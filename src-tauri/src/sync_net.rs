@@ -324,6 +324,7 @@ impl<H: Host> Node<H> {
                     return Ok(());
                 };
                 let summary = run_sync(host, &conn, false, &peer).await?;
+                touch_peer(host, &peer)?;
                 host.synced(&summary);
                 Ok(())
             }
@@ -485,21 +486,26 @@ impl<H: Host> Node<H> {
         }
         let conn = connect(&self.endpoint, target, SYNC_ALPN).await?;
         let summary = run_sync(&self.host, &conn, true, peer).await?;
+        touch_peer(&self.host, peer)?;
         self.host.synced(&summary);
-        self.host.with_db(|c| {
-            c.execute("UPDATE sync_peers SET last_sync = datetime('now') WHERE id = ?1", [peer])
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })?;
         Ok(summary)
     }
+}
+
+/// Notes that a sync with this device just ended well (on both sides: the one that called and the one that answered).
+fn touch_peer<H: Host>(host: &H, peer: &str) -> Result<(), String> {
+    host.with_db(|c| {
+        c.execute("UPDATE sync_peers SET last_sync = datetime('now') WHERE id = ?1", [peer])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
 }
 
 async fn connect(endpoint: &Endpoint, target: EndpointAddr, alpn: &[u8]) -> Result<Connection, String> {
     match timeout(CONNECT, endpoint.connect(target, alpn)).await {
         Ok(Ok(conn)) => Ok(conn),
         Ok(Err(e)) => Err(format!("No se pudo conectar con el otro aparato: {e}")),
-        Err(_) => Err("No se encuentra el otro aparato: comprueba que está abierto y en la misma red".to_string()),
+        Err(_) => Err("No se encuentra el otro aparato: comprueba que está abierto y en la misma red. Si es un ordenador, prueba a sincronizar desde él: su cortafuegos puede estar bloqueando la entrada".to_string()),
     }
 }
 
@@ -526,7 +532,9 @@ async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str
         if sent_bye && got_bye {
             break;
         }
-        let wait = IDLE.min(deadline.saturating_duration_since(Instant::now()));
+        // the other device's hello comes as soon as the stream opens: a long silence before it is a lost connection
+        let patience = if session.peer().is_none() { CONNECT } else { IDLE };
+        let wait = patience.min(deadline.saturating_duration_since(Instant::now()));
         if wait.is_zero() {
             return Err("La sincronización se alargó demasiado y se cortó".to_string());
         }
@@ -694,6 +702,9 @@ mod tests {
             let summary = b.sync_with(&device(&ha)).await.unwrap();
             assert_eq!((summary.applied, summary.rejected), (0, 0), "b takes nothing from an empty a: {summary:?}");
             assert_eq!(rows(&ha), rows(&hb), "a has all of b now");
+            // a only answered, and still notes that they synced
+            let answered: String = ha.db.lock().unwrap().query_row("SELECT last_sync FROM sync_peers", [], |r| r.get(0)).unwrap();
+            assert!(!answered.is_empty(), "the one that answers notes the sync too");
             assert_eq!(std::fs::read(ha.files.join(&image.file)).unwrap(), vec![7u8; crate::sync_files::CHUNK + 5]);
 
             // and a change on a, started by a (it learned b's address when they paired)
@@ -705,8 +716,10 @@ mod tests {
             let again = b.sync_with(&device(&ha)).await.unwrap();
             assert_eq!(rows(&ha), rows(&hb));
             assert_eq!((again.rejected, again.dropped), (0, 0));
-            let last: String = ha.db.lock().unwrap().query_row("SELECT last_sync FROM sync_peers", [], |r| r.get(0)).unwrap();
-            assert!(!last.is_empty(), "the time of the last sync is kept");
+            for h in [&ha, &hb] {
+                let last: String = h.db.lock().unwrap().query_row("SELECT last_sync FROM sync_peers", [], |r| r.get(0)).unwrap();
+                assert!(!last.is_empty(), "the time of the last sync is kept, on the side that called and on the one that answered");
+            }
             a.stop().await;
             b.stop().await;
         });

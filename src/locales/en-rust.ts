@@ -355,8 +355,8 @@ export const enRust: Record<string, string> = {
   "No se sabe dónde está el otro aparato: vuelve a emparejarlos":
     "It isn't known where the other device is: pair them again",
   "No se pudo conectar con el otro aparato: {e}": "Couldn't connect to the other device: {e}",
-  "No se encuentra el otro aparato: comprueba que está abierto y en la misma red":
-    "The other device can't be found: check that it's open and on the same network",
+  "No se encuentra el otro aparato: comprueba que está abierto y en la misma red. Si es un ordenador, prueba a sincronizar desde él: su cortafuegos puede estar bloqueando la entrada":
+    "The other device can't be found: check that it's open and on the same network. If it's a computer, try syncing from it: its firewall may be blocking the connection",
   "El otro aparato no es el que se emparejó": "The other device is not the one that was paired",
   "El código de emparejamiento no es válido": "The pairing code is not valid",
   "Se perdió la conexión con el otro aparato: {e}": "Lost the connection to the other device: {e}",
