@@ -40,6 +40,9 @@ const PAIR_FRAME_MAX: usize = 4 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 const SESSION_MAX: Duration = Duration::from_secs(30 * 60);
 const CONNECT: Duration = Duration::from_secs(15);
+/// The other device's greeting comes as soon as the stream opens: without it after this long, the connection is
+/// not working.
+const GREETING: Duration = Duration::from_secs(5);
 const PAIR_WINDOW: Duration = Duration::from_secs(120);
 const PAIR_TRIES: u32 = 5;
 /// Connections being handled at once: a device on the network cannot make this one do unlimited work.
@@ -328,7 +331,7 @@ impl<H: Host> Node<H> {
                     conn.close(1u32.into(), b"not paired");
                     return Ok(());
                 };
-                let summary = run_sync(host, &conn, false, &peer).await?;
+                let summary = run_sync(host, &conn, false, &peer, &mut false).await?;
                 touch_peer(host, &peer)?;
                 host.synced(&summary);
                 Ok(())
@@ -472,6 +475,8 @@ impl<H: Host> Node<H> {
         };
         let _ = send.finish();
         conn.close(0u32.into(), b"done");
+        // let the closing finish before the first sync on a new connection to the same device
+        let _ = timeout(Duration::from_secs(1), conn.closed()).await;
         result
     }
 
@@ -489,11 +494,25 @@ impl<H: Host> Node<H> {
         for addr in &addrs {
             target = target.with_ip_addr(*addr);
         }
-        let conn = connect(&self.endpoint, target, SYNC_ALPN).await?;
-        let summary = run_sync(&self.host, &conn, true, peer).await?;
-        touch_peer(&self.host, peer)?;
-        self.host.synced(&summary);
-        Ok(summary)
+        let mut retried = false;
+        loop {
+            let conn = connect(&self.endpoint, target.clone(), SYNC_ALPN).await?;
+            let mut greeted = false;
+            match run_sync(&self.host, &conn, true, peer, &mut greeted).await {
+                Ok(summary) => {
+                    touch_peer(&self.host, peer)?;
+                    self.host.synced(&summary);
+                    return Ok(summary);
+                }
+                // A connection that opened but never greeted has been seen right after pairing (not understood, and
+                // not reproduced at will): once more on a new connection, instead of making the person press again.
+                Err(_) if !greeted && !retried => {
+                    retried = true;
+                    conn.close(4u32.into(), b"no greeting");
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -516,7 +535,9 @@ async fn connect(endpoint: &Endpoint, target: EndpointAddr, alpn: &[u8]) -> Resu
 
 /// One session over a connection. `dialer` is the side that opened it: it opens the stream and closes the
 /// connection at the end (the other waits for that, so that what it sent last is not lost).
-async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str) -> Result<Summary, String> {
+/// `greeted` is set once the other device has said hello (so that a caller can tell a connection that never worked
+/// from one that broke half way).
+async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str, greeted: &mut bool) -> Result<Summary, String> {
     let (mut send, mut recv) = if dialer {
         conn.open_bi().await.or_else(lost)?
     } else {
@@ -538,7 +559,7 @@ async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str
             break;
         }
         // the other device's hello comes as soon as the stream opens: a long silence before it is a lost connection
-        let patience = if session.peer().is_none() { CONNECT } else { IDLE };
+        let patience = if session.peer().is_none() { GREETING } else { IDLE };
         let wait = patience.min(deadline.saturating_duration_since(Instant::now()));
         if wait.is_zero() {
             return Err("La sincronización se alargó demasiado y se cortó".to_string());
@@ -551,6 +572,7 @@ async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str
             continue;
         }
         let replies = host.with_db(|c| session.receive(c, msg))?;
+        *greeted = session.peer().is_some();
         // the hello has to come from the device whose key this is: a paired device cannot pass for another
         if session.peer().is_some_and(|p| p != peer) {
             return Err("El otro aparato no es el que se emparejó".to_string());
@@ -813,6 +835,55 @@ mod tests {
             for n in [a, b, c] {
                 n.stop().await;
             }
+        });
+    }
+
+    /// A connection that opens and never greets is given up after a few seconds (not a minute) and tried once more
+    /// on a new connection before the person is told.
+    #[test]
+    fn a_connection_that_never_greets_is_tried_twice_and_given_up_quickly() {
+        let ha = host();
+        run(async {
+            let a = node(&ha, "A").await;
+            // a device that accepts connections and says nothing
+            let key = SecretKey::generate();
+            let mute = Builder::empty()
+                .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .secret_key(key.clone())
+                .alpns(vec![SYNC_ALPN.to_vec()])
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .bind()
+                .await
+                .unwrap();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (listener, count) = (mute.clone(), accepted.clone());
+            tokio::spawn(async move {
+                while let Some(incoming) = listener.accept().await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.accept().unwrap().await {
+                            let _stream = conn.accept_bi().await;
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                    });
+                }
+            });
+            let id = uuid::Uuid::new_v4().to_string();
+            let addrs = mute.bound_sockets();
+            ha.with_db(|c| add_peer(c, &id, "Mudo", &key.public(), &addrs)).unwrap();
+            let started = Instant::now();
+            let err = a.sync_with(&id).await.unwrap_err();
+            let took = started.elapsed();
+            assert!(err.contains("no responde"), "{err}");
+            assert!(
+                took > Duration::from_secs(2 * 5 - 1) && took < Duration::from_secs(2 * 5 + 4),
+                "two tries of {GREETING:?}, not {took:?}"
+            );
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2, "a new connection for the second try");
+            a.stop().await;
+            mute.close().await;
         });
     }
 
