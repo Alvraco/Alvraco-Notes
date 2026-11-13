@@ -365,4 +365,8 @@ export const enRust: Record<string, string> = {
     "This device's key is damaged; it is not replaced so that the pairings aren't lost",
   "No se pudo leer la clave de este aparato: {e}": "Couldn't read this device's key: {e}",
   "La sincronización está apagada": "Syncing is turned off",
+  "No se pudo crear la regla del cortafuegos": "Couldn't create the firewall rule",
+  "No se pudo crear la regla del cortafuegos: ¿se canceló el permiso?":
+    "Couldn't create the firewall rule: was the permission cancelled?",
+  "Este sistema no necesita una regla del cortafuegos": "This system doesn't need a firewall rule",
 };

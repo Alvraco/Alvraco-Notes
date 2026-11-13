@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { askConfirm, pendingQuestion } from "../lib/confirm";
 import {
+  syncAllowFirewall,
   syncCancelPairing,
+  syncFirewallNeeded,
   syncForget,
   syncNow,
   syncOfferPairing,
@@ -65,6 +67,8 @@ export function SyncDialog({
   // the name being typed (null: the saved one), saved when the field is left: a half-typed name is not a name
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // Windows only: no firewall rule for this program, so other devices may not get in
+  const [firewallNeeded, setFirewallNeeded] = useState(false);
   const peersWhenOffered = useRef(0);
   const codeRef = useRef<HTMLTextAreaElement>(null);
 
@@ -84,6 +88,12 @@ export function SyncDialog({
       .catch((e) => setError(String(e)));
   }, []);
   useEffect(refresh, [refresh]);
+  const checkFirewall = useCallback(() => {
+    syncFirewallNeeded()
+      .then(setFirewallNeeded)
+      .catch(() => setFirewallNeeded(false));
+  }, []);
+  useEffect(checkFirewall, [checkFirewall]);
   // while the dialog is open, the other device can pair at any moment
   useEffect(() => {
     const timer = window.setInterval(refresh, 2000);
@@ -149,6 +159,12 @@ export function SyncDialog({
       const summary = await syncNow(peer.id);
       setNotice(describe(summary));
       if (summary.applied + summary.files > 0) onSynced();
+    });
+
+  const allowFirewall = () =>
+    run("firewall", async () => {
+      await syncAllowFirewall();
+      checkFirewall();
     });
 
   const forget = async (peer: SyncPeer) => {
@@ -217,6 +233,25 @@ export function SyncDialog({
                     onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
                   />
                 </label>
+
+                {firewallNeeded && (
+                  <div className="sync-firewall" role="note">
+                    <p className="sync-note">
+                      {t(
+                        "El cortafuegos de Windows puede estar impidiendo que otros aparatos (por ejemplo, el móvil) lleguen a este ordenador. Permítelo una vez: Windows te pedirá permiso.",
+                      )}
+                    </p>
+                    <div className="sync-actions">
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void allowFirewall()}
+                      >
+                        {t("Permitir en el cortafuegos")}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <h4>{t("Emparejar con otro aparato")}</h4>
                 <p className="sync-note">

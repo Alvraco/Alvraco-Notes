@@ -13,6 +13,7 @@ use crate::sync_session::Summary;
 use iroh::SecretKey;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -55,6 +56,10 @@ struct Config {
     enabled: bool,
     /// How this device is shown on the others (they get it when pairing).
     name: String,
+    /// The UDP port this device listens on. It is kept between runs: the other devices remember where this one was
+    /// (address and port) from the pairing, so a port that changed at every start would leave them knocking on a
+    /// door that is gone. 0: not chosen yet.
+    port: u16,
 }
 
 impl Default for Config {
@@ -63,6 +68,7 @@ impl Default for Config {
             enabled: false,
             // nothing personal: the name of the computer can carry the name of its owner
             name: format!("AlbaRo Notes ({})", std::env::consts::OS),
+            port: 0,
         }
     }
 }
@@ -129,8 +135,19 @@ async fn start_node(app: &AppHandle) -> Result<Arc<Node<AppHost>>, String> {
     let dir = data_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let key = load_key(&dir.join("sync-key"))?;
-    let config = load_config(&dir.join("sync-config.json"));
-    let node = Node::start(AppHost(app.clone()), key, config.name, None).await?;
+    let path = dir.join("sync-config.json");
+    let config = load_config(&path);
+    let host = AppHost(app.clone());
+    let on = |port: u16| Some(SocketAddr::from(([0, 0, 0, 0], port)));
+    // the port of last time; if something else has it now (or there is none yet), any free one, which is kept
+    let node = match Node::start(host.clone(), key.clone(), config.name.clone(), on(config.port)).await {
+        Ok(node) => node,
+        Err(_) if config.port != 0 => Node::start(host, key, config.name.clone(), on(0)).await?,
+        Err(e) => return Err(e),
+    };
+    if let Some(port) = node.port().filter(|p| *p != config.port) {
+        save_config(&path, &Config { port, ..config })?;
+    }
     node.run();
     Ok(Arc::new(node))
 }
@@ -151,6 +168,82 @@ pub fn start(app: AppHandle) {
 
 async fn running(state: &SyncState) -> Result<Arc<Node<AppHost>>, String> {
     state.node.lock().await.clone().ok_or_else(|| "La sincronización está apagada".to_string())
+}
+
+// -------------------------------------------------------------- firewall
+
+/// Windows' firewall lets nothing in to a program that has no rule, and a program that listens on UDP is not always
+/// asked about (it was not, in the tests): the device that is called from outside (a phone calling the computer)
+/// never gets through. The person can allow it with one click (Windows asks for permission to change the
+/// firewall); the rule is for this program only, UDP, coming in, on private and domain networks (not public ones).
+mod firewall {
+    /// Whether a path can be put in a command line, between quotes, without any trick that a shell would read.
+    pub(super) fn safe(path: &str) -> bool {
+        !path.contains(['"', '\'', '`', '$', '%', '^', '&', '|', '<', '>', ';', '\n', '\r'])
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        const RULE: &str = "AlbaRo Notes (sincronizacion)";
+
+        /// The path of this program, if it is safe to put in a command line.
+        fn exe() -> Result<String, String> {
+            let path = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+            if !super::safe(&path) {
+                return Err("No se pudo crear la regla del cortafuegos".to_string());
+            }
+            Ok(path)
+        }
+
+        fn run(program: &str, args: &[&str]) -> Option<std::process::Output> {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: no console flashes on the screen
+            std::process::Command::new(program).args(args).creation_flags(0x0800_0000).output().ok()
+        }
+
+        pub fn allowed() -> bool {
+            let Ok(path) = exe() else { return true };
+            let name = format!("name={RULE}");
+            let Some(out) = run("netsh", &["advfirewall", "firewall", "show", "rule", &name, "verbose"]) else {
+                return true;
+            };
+            // the labels are in the language of Windows; the path of the program is not
+            out.status.success() && String::from_utf8_lossy(&out.stdout).to_lowercase().contains(&path.to_lowercase())
+        }
+
+        pub fn allow() -> Result<(), String> {
+            let path = exe()?;
+            let netsh = format!("advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow program=\"{path}\" protocol=UDP profile=private,domain");
+            let script = format!("$p = Start-Process -FilePath netsh -ArgumentList '{netsh}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode");
+            if run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]).is_some_and(|o| o.status.success()) {
+                Ok(())
+            } else {
+                Err("No se pudo crear la regla del cortafuegos: ¿se canceló el permiso?".to_string())
+            }
+        }
+    }
+
+    /// Whether a rule for this very program exists (or there is no firewall to ask: other systems).
+    #[cfg(windows)]
+    pub fn allowed() -> bool {
+        windows::allowed()
+    }
+
+    #[cfg(not(windows))]
+    pub fn allowed() -> bool {
+        true
+    }
+
+    /// Creates the rule, asking Windows for permission (UAC); a refusal is an error.
+    #[cfg(windows)]
+    pub fn allow() -> Result<(), String> {
+        windows::allow()
+    }
+
+    #[cfg(not(windows))]
+    pub fn allow() -> Result<(), String> {
+        Err("Este sistema no necesita una regla del cortafuegos".to_string())
+    }
 }
 
 // -------------------------------------------------------------- commands
@@ -262,6 +355,18 @@ pub async fn sync_now(state: State<'_, SyncState>, peer: String) -> Result<Summa
     running(&state).await?.sync_with(&peer).await
 }
 
+/// Whether the firewall of this computer may be keeping other devices out (Windows, no rule for this program yet).
+#[tauri::command]
+pub async fn sync_firewall_needed() -> bool {
+    tauri::async_runtime::spawn_blocking(|| !firewall::allowed()).await.unwrap_or(false)
+}
+
+/// Allows this program through the firewall (Windows asks the person for permission).
+#[tauri::command]
+pub async fn sync_allow_firewall() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(firewall::allow).await.map_err(|e| e.to_string())?
+}
+
 /// Forgets a paired device. It does not take back what that device already has.
 #[tauri::command]
 pub async fn sync_forget(app: AppHandle, peer: String) -> Result<(), String> {
@@ -302,6 +407,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_plain_path_goes_into_the_firewall_command() {
+        assert!(firewall::safe(r"C:\Users\Ana María\AppData\Local\AlbaRo Notes\albaro-notes.exe"));
+        for bad in [
+            "C:/a\"b.exe",
+            "C:/a'b.exe",
+            "C:/a;calc.exe",
+            "C:/a&calc",
+            "C:/a|b",
+            "C:/%TEMP%/a",
+            "C:/a`b",
+            "C:/$x",
+            "C:/a\nb",
+        ] {
+            assert!(!firewall::safe(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn hex_round_trips() {
         let bytes: [u8; 32] = std::array::from_fn(|i| (i * 8) as u8);
         assert_eq!(from_hex(&to_hex(&bytes)), Some(bytes));
@@ -318,6 +441,7 @@ mod tests {
             &Config {
                 enabled: true,
                 name: "Mi móvil".into(),
+                port: 40123,
             },
         )
         .unwrap();
@@ -325,7 +449,8 @@ mod tests {
             load_config(&path),
             Config {
                 enabled: true,
-                name: "Mi móvil".into()
+                name: "Mi móvil".into(),
+                port: 40123,
             }
         );
         for bad in ["", "{", "[]", r#"{"enabled": true, "name": ""}"#, r#"{"enabled": "yes"}"#] {

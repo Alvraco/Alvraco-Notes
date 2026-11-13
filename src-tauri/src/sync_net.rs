@@ -282,6 +282,11 @@ impl<H: Host> Node<H> {
         self.endpoint.id()
     }
 
+    /// The UDP port it listens on (IPv4).
+    pub fn port(&self) -> Option<u16> {
+        self.endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port)
+    }
+
     /// Starts accepting connections (until `stop`).
     pub fn run(&self) {
         let (endpoint, host, offer, permits, name) = (self.endpoint.clone(), self.host.clone(), self.offer.clone(), self.permits.clone(), self.name.clone());
@@ -808,6 +813,23 @@ mod tests {
             for n in [a, b, c] {
                 n.stop().await;
             }
+        });
+    }
+
+    /// What the other devices remember of this one is its address and port: the port it asked for is the one it keeps.
+    #[test]
+    fn a_device_can_come_back_on_the_same_port() {
+        let h = host();
+        run(async {
+            let first = node(&h, "A").await;
+            let port = first.port().expect("a port");
+            first.stop().await;
+            drop(first);
+            let again = Node::start(h.clone(), SecretKey::generate(), "A".into(), Some(SocketAddr::from(([127, 0, 0, 1], port))))
+                .await
+                .unwrap();
+            assert_eq!(again.port(), Some(port));
+            again.stop().await;
         });
     }
 

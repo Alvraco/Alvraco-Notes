@@ -1376,4 +1376,7 @@ export const en: Record<string, string> = {
     "A paired device receives everything in this app: only pair devices of yours.",
   "En el móvil, deja la app abierta y en primer plano mientras sincroniza.":
     "On a phone, keep the app open and in the foreground while it syncs.",
+  "El cortafuegos de Windows puede estar impidiendo que otros aparatos (por ejemplo, el móvil) lleguen a este ordenador. Permítelo una vez: Windows te pedirá permiso.":
+    "The Windows firewall may be keeping other devices (your phone, for example) from reaching this computer. Allow it once: Windows will ask for permission.",
+  "Permitir en el cortafuegos": "Allow in the firewall",
 };

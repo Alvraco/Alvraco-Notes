@@ -41,6 +41,10 @@ export const syncCancelPairing = () => invoke<void>("sync_cancel_pairing");
 export const syncPair = (code: string) =>
   invoke<{ id: string; name: string }>("sync_pair", { code });
 export const syncNow = (peer: string) => invoke<SyncSummary>("sync_now", { peer });
+/** Windows only: the firewall may be keeping other devices out (no rule for this program yet). */
+export const syncFirewallNeeded = () => invoke<boolean>("sync_firewall_needed");
+/** Creates the rule; Windows asks the person for permission first. */
+export const syncAllowFirewall = () => invoke<void>("sync_allow_firewall");
 export const syncForget = (peer: string) => invoke<void>("sync_forget", { peer });
 
 /** Something arrived from another device (a sync that was started there or here): read again what is shown. */

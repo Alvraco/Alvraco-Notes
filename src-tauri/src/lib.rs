@@ -121,6 +121,8 @@ pub fn run() {
             sync_service::sync_pair,
             sync_service::sync_now,
             sync_service::sync_forget,
+            sync_service::sync_firewall_needed,
+            sync_service::sync_allow_firewall,
             commands::get_page_content,
             commands::save_page_content,
             commands::get_synced_block,
