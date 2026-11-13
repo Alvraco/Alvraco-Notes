@@ -1182,6 +1182,17 @@ pub fn create_view(conn: &Connection, database_id: &str, name: &str, kind: &str)
     })
 }
 
+/// A view row as it is stored, arriving from another device: its name, kind and config checked against the
+/// properties the database has now (what `update_view_config` does).
+pub(crate) fn check_stored_view(conn: &Connection, database_id: &str, name: &str, kind: &str, config: &str) -> Result<(), String> {
+    clean_view_name(name)?;
+    if !VIEW_KINDS.contains(&kind) {
+        return Err(format!("Tipo de vista desconocido: {kind}"));
+    }
+    let raw: Value = serde_json::from_str(config).map_err(|_| "La configuración de la vista no es JSON".to_string())?;
+    validate_config(&parse_config(&raw)?, &load_schema(conn, database_id)?, kind)
+}
+
 /// Every database has at least one view; this is the one created with it.
 pub fn create_default_view(conn: &Connection, database_id: &str) -> Result<(), String> {
     create_view(conn, database_id, "Tabla", "table").map(|_| ())

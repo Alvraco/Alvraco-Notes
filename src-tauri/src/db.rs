@@ -417,6 +417,13 @@ pub(crate) fn run_migrations_up_to(conn: &Connection, target: i64) -> rusqlite::
         conn.pragma_update(None, "user_version", 23)?;
     }
 
+    if current_version < 24 && target >= 24 {
+        // syncing between devices (sync.rs): this device's id, its peers and the list of rows with their clock stamps.
+        conn.execute_batch(crate::sync::SCHEMA)?;
+        crate::sync::start(conn)?;
+        conn.pragma_update(None, "user_version", 24)?;
+    }
+
     Ok(())
 }
 
@@ -803,7 +810,7 @@ pub fn list_pages(conn: &Connection) -> rusqlite::Result<Vec<PageSummary>> {
 /// The covers a page can have: one of Notion's colours, the palette of a season, or an uploaded image.
 const COVER_SEASONS: [&str; 9] = ["spring", "summer", "summerSun", "autumn", "winter", "christmas", "halloween", "easter", "anniversary"];
 
-fn valid_cover(cover: &str) -> bool {
+pub(crate) fn valid_cover(cover: &str) -> bool {
     match cover.split_once(':') {
         Some(("color", name)) => crate::databases::COLORS.contains(&name) && name != "default",
         Some(("season", name)) => COVER_SEASONS.contains(&name),
@@ -960,14 +967,16 @@ pub fn rename_page(conn: &Connection, page_id: &str, title: &str) -> Result<(), 
     if title.chars().count() > MAX_TITLE {
         return Err(format!("El título no puede pasar de {MAX_TITLE} caracteres"));
     }
-    let (block_id, content): (String, String) = conn
+    // a page whose text has not arrived yet (it is being synced) has none: it starts with the title
+    let block: Option<(String, String)> = conn
         .query_row(
             "SELECT id, content FROM blocks WHERE page_id = ?1 AND parent_id IS NULL AND type = 'doc' LIMIT 1",
             [page_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
+        .optional()
         .map_err(|e| e.to_string())?;
-    let mut doc = editable_doc(&content);
+    let mut doc = editable_doc(block.as_ref().map_or("", |(_, content)| content));
     let blocks = doc["content"].as_array_mut().expect("just ensured this is an array");
     let first_is_heading = blocks.first().and_then(|n| n.get("type")).and_then(Value::as_str) == Some("heading");
     if first_is_heading {
@@ -975,9 +984,14 @@ pub fn rename_page(conn: &Connection, page_id: &str, title: &str) -> Result<(), 
     } else {
         blocks.insert(0, heading_node(title));
     }
-    conn.execute("UPDATE blocks SET content = ?1, updated_at = datetime('now') WHERE id = ?2", (doc.to_string(), &block_id))
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    match block {
+        Some((block_id, _)) => {
+            conn.execute("UPDATE blocks SET content = ?1, updated_at = datetime('now') WHERE id = ?2", (doc.to_string(), &block_id))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        None => save_page_content(conn, page_id, &doc),
+    }
 }
 
 pub fn delete_page(conn: &Connection, page_id: &str) -> rusqlite::Result<()> {
@@ -1053,9 +1067,11 @@ fn validate_dates(node: &Value) -> Result<(), String> {
 /// A page's whole document. Generous (a page of drawings holds up to ~1.2 MB per canvas, and the
 /// importer already refuses 4 MB of text), but bounded: every save also reindexes the page, so an
 /// unbounded document would make each autosave slower and the database grow without limit.
-const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
-pub fn save_page_content(conn: &Connection, page_id: &str, content: &Value) -> Result<(), String> {
+/// Everything a page's document must satisfy before it is stored, wherever it comes from (the editor, the
+/// importer, another device). `kind` is the `pages.kind` of its page.
+pub(crate) fn check_page_doc(content: &Value, kind: Option<&str>) -> Result<(), String> {
     let content_str = serde_json::to_string(content).expect("Value serialization cannot fail");
     if content_str.len() > MAX_PAGE_BYTES {
         return Err("La página es demasiado grande".to_string());
@@ -1064,14 +1080,19 @@ pub fn save_page_content(conn: &Connection, page_id: &str, content: &Value) -> R
     validate_dates(content)?;
     crate::attachments::validate_refs(content)?;
     validate::validate_blocks(content, false)?;
+    if kind == Some("database") {
+        validate::check_database_page_doc(content)?;
+    }
+    Ok(())
+}
 
+pub fn save_page_content(conn: &Connection, page_id: &str, content: &Value) -> Result<(), String> {
     let kind: Option<String> = conn
         .query_row("SELECT kind FROM pages WHERE id = ?1", [page_id], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
-    if kind.as_deref() == Some("database") {
-        validate::check_database_page_doc(content)?;
-    }
+    check_page_doc(content, kind.as_deref())?;
+    let content_str = serde_json::to_string(content).expect("Value serialization cannot fail");
 
     let existing_block_id: Option<String> = conn
         .query_row(
@@ -1099,7 +1120,22 @@ pub fn save_page_content(conn: &Connection, page_id: &str, content: &Value) -> R
 
 /// A synced block's document is stored once and referenced by id from any
 /// number of pages, so cap it like a page rather than trusting the client.
-const MAX_SYNCED_BYTES: usize = 1_000_000;
+pub(crate) const MAX_SYNCED_BYTES: usize = 1_000_000;
+
+/// What a synced block's document must satisfy before it is stored (the editor's save and another device's copy).
+pub(crate) fn check_synced_doc(content: &Value) -> Result<(), String> {
+    if content.get("type").and_then(Value::as_str) != Some("doc") {
+        return Err("A synced block must be saved as a doc".to_string());
+    }
+    validate_dates(content)?;
+    validate::validate_doc(content)?;
+    crate::attachments::validate_refs(content)?;
+    validate::validate_blocks(content, true)?;
+    if serde_json::to_string(content).expect("Value serialization cannot fail").len() > MAX_SYNCED_BYTES {
+        return Err("El bloque sincronizado es demasiado grande".to_string());
+    }
+    Ok(())
+}
 
 pub fn get_synced_block(conn: &Connection, id: &str) -> Result<Option<Value>, String> {
     if !validate::is_uuid(id) {
@@ -1118,18 +1154,8 @@ pub fn save_synced_block(conn: &Connection, id: &str, content: &Value) -> Result
     if !validate::is_uuid(id) {
         return Err("Invalid synced block id".to_string());
     }
-    if content.get("type").and_then(Value::as_str) != Some("doc") {
-        return Err("A synced block must be saved as a doc".to_string());
-    }
-    validate_dates(content)?;
-    validate::validate_doc(content)?;
-    crate::attachments::validate_refs(content)?;
-    validate::validate_blocks(content, true)?;
-
+    check_synced_doc(content)?;
     let content_str = serde_json::to_string(content).expect("Value serialization cannot fail");
-    if content_str.len() > MAX_SYNCED_BYTES {
-        return Err("El bloque sincronizado es demasiado grande".to_string());
-    }
     conn.execute(
         "INSERT INTO synced_blocks (id, content) VALUES (?1, ?2)
          ON CONFLICT(id) DO UPDATE SET content = excluded.content, updated_at = datetime('now')",
@@ -1276,7 +1302,7 @@ mod tests {
 
         let conn = init(&dir).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         let secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap();
         assert_eq!(secure, 1, "secure_delete is on for the app's own connection");
         drop(conn);
@@ -1300,7 +1326,7 @@ mod tests {
         run_migrations(&conn).unwrap();
         assert_eq!(state(&conn), before, "nothing of the pages changed");
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         let trashed: i64 = conn.query_row("SELECT COUNT(*) FROM trash", [], |r| r.get(0)).unwrap();
         assert_eq!(trashed, 0);
         run_migrations(&conn).unwrap(); // a second run does nothing

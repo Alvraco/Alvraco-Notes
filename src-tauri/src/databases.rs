@@ -680,6 +680,82 @@ pub fn rename_select_option(conn: &Connection, id: &str, old: &str, new: &str) -
     tx.commit().map_err(sql)
 }
 
+/// A property row as it is stored, arriving from another device: what `add_property` and the editing commands
+/// would have accepted for its name, kind, config and icon (no key a config does not have, no colour or group
+/// that does not exist).
+pub(crate) fn check_stored_property(name: &str, kind: &str, config: &str, icon: Option<&str>) -> Result<(), String> {
+    clean_name(name, false)?;
+    if !KINDS.contains(&kind) {
+        return Err(format!("Tipo de propiedad desconocido: {kind}"));
+    }
+    check_icon(icon)?;
+    let config: Value = serde_json::from_str(config).map_err(|_| "La configuración de la propiedad no es JSON".to_string())?;
+    let object = config.as_object().ok_or("La configuración de la propiedad debe ser un objeto")?;
+    let allowed: &[&str] = match kind {
+        "select" => &["options", "colors", "status", "groups"],
+        "tags" => &["options", "colors"],
+        "relation" => &["target"],
+        "text" => &["format"],
+        _ => &[],
+    };
+    if let Some(key) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("La configuración no admite «{key}»"));
+    }
+    match kind {
+        "select" | "tags" => {
+            clean_options(object.get("options").unwrap_or(&Value::Null))?;
+            let names = |key: &str, valid: &[&str]| -> Result<(), String> {
+                let Some(map) = object.get(key) else { return Ok(()) };
+                let map = map.as_object().filter(|m| m.len() <= MAX_OPTIONS).ok_or("Colores o grupos no válidos")?;
+                if map.iter().all(|(k, v)| k.chars().count() <= MAX_NAME && v.as_str().is_some_and(|v| valid.contains(&v))) {
+                    Ok(())
+                } else {
+                    Err("Colores o grupos no válidos".to_string())
+                }
+            };
+            names("colors", &COLORS)?;
+            names("groups", &STATUS_GROUPS)?;
+            if object.get("status").is_some_and(|s| !s.is_boolean()) {
+                return Err("«status» debe ser verdadero o falso".to_string());
+            }
+        }
+        "relation" => {
+            relation_target(&config)?;
+        }
+        "text" => {
+            text_config(&config)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `target` of a relation's config: the id of the database it points at.
+fn relation_target(config: &Value) -> Result<&str, String> {
+    config
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|t| is_uuid(t))
+        .ok_or_else(|| "Una relación necesita una base de datos de destino".to_string())
+}
+
+/// Whether `stored` (what the `value` column holds) is something `set_value` could have stored in a property of
+/// this kind and config: a number is a number, a date a real date, a select value one of its options, and so on.
+pub(crate) fn check_stored_value(kind: &str, config: &str, stored: &Value) -> Result<(), String> {
+    // the form each kind is stored in (checkbox: 1; tags and place: JSON text) back to the form `set_value` takes
+    let input = match (kind, stored) {
+        ("checkbox", Value::Number(n)) if n.as_i64() == Some(1) => Value::Bool(true),
+        ("tags" | "place", Value::String(s)) => serde_json::from_str(s).map_err(|_| "El valor no es JSON".to_string())?,
+        ("checkbox" | "tags" | "place", _) => return Err("Valor no válido para esta propiedad".to_string()),
+        (_, Value::Null) => return Err("Un valor vacío no se guarda".to_string()),
+        (_, other) => other.clone(),
+    };
+    match scalar(kind, config, &input)? {
+        Some(_) => Ok(()),
+        None => Err("Un valor vacío no se guarda".to_string()),
+    }
+}
+
 const MAX_ICON: usize = 64;
 
 /// An icon (of a column or of a page): trimmed, or `None` when empty; a name or an emoji with no markup or spaces.

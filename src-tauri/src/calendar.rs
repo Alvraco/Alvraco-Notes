@@ -338,10 +338,17 @@ pub(crate) fn starts(rule: &Repeat, first: &str, up_to: i64, mut f: impl FnMut(i
     }
 }
 
-fn clean(conn: &Connection, input: &EntryInput) -> Result<Clean, String> {
+/// `from_peer`: the entry comes from another device, where its task was a task. Here that task's list may have
+/// lost its role (two devices each made one: the older stays the tasks list), so any page will do.
+fn clean(conn: &Connection, input: &EntryInput, from_peer: bool) -> Result<Clean, String> {
     let (task_id, title) = match &input.task_id {
         Some(task) => {
-            if !tasks::is_task(conn, task)? {
+            let known = if from_peer {
+                conn.prepare_cached("SELECT 1 FROM pages WHERE id = ?1").and_then(|mut s| s.exists([task])).map_err(sql)?
+            } else {
+                tasks::is_task(conn, task)?
+            };
+            if !known {
                 return Err("La tarea no existe".to_string());
             }
             // a scheduled task shows the task's title unless this entry was given a name of its own (the task keeps its title)
@@ -395,6 +402,11 @@ fn clean(conn: &Connection, input: &EntryInput) -> Result<Clean, String> {
         note: opt_text(&input.note, "La nota", MAX_NOTE)?,
         repeat,
     })
+}
+
+/// Whether `create_entry` would accept this entry (an entry arriving from another device is checked with it).
+pub(crate) fn check_entry(conn: &Connection, input: &EntryInput) -> Result<(), String> {
+    clean(conn, input, true).map(|_| ())
 }
 
 type Row = (
@@ -473,7 +485,7 @@ fn check_room(conn: &Connection, task_id: Option<&str>, replacing: Option<&str>)
 }
 
 pub fn create_entry(conn: &Connection, input: &EntryInput) -> Result<CalendarEntry, String> {
-    let c = clean(conn, input)?;
+    let c = clean(conn, input, false)?;
     check_room(conn, c.task_id.as_deref(), None)?;
     let id = uuid::Uuid::new_v4().to_string();
     conn.execute(
@@ -486,7 +498,7 @@ pub fn create_entry(conn: &Connection, input: &EntryInput) -> Result<CalendarEnt
 
 pub fn update_entry(conn: &Connection, id: &str, input: &EntryInput) -> Result<CalendarEntry, String> {
     get_entry(conn, id)?; // exists
-    let c = clean(conn, input)?;
+    let c = clean(conn, input, false)?;
     check_room(conn, c.task_id.as_deref(), Some(id))?;
     conn.execute(
         "UPDATE calendar_entries SET task_id = ?2, title = ?3, starts_at = ?4, ends_at = ?5, all_day = ?6, color = ?7, location = ?8, note = ?9, recurrence = ?10 WHERE id = ?1",
@@ -554,7 +566,7 @@ pub fn update_series(conn: &Connection, id: &str, input: &EntryInput, scope: Sco
     };
     // The edit is validated before anything slices its dates: this path used to cut `input.start[..10]`
     // first and let the check run later inside `update_entry`, so `start: "x"` aborted the app.
-    clean(conn, input)?;
+    clean(conn, input, false)?;
     let occ = occurrence.ok_or("Falta la ocurrencia que se edita")?;
     require_occurrence(conn, &master, &rule, occ)?;
     let first = master.start[..10] == *occ;

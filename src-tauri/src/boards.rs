@@ -12,7 +12,7 @@ use serde::Serialize;
 const MAX_BOARDS: i64 = 50;
 const MAX_LISTS: i64 = 50;
 const MAX_CARDS: i64 = 500;
-const MAX_NAME: usize = 100;
+pub(crate) const MAX_NAME: usize = 100;
 /// The lists a new board starts with (the user renames, adds or removes them).
 fn starting_lists() -> [&'static str; 3] {
     [

@@ -303,4 +303,27 @@ export const enRust: Record<string, string> = {
   "El formulario no pide el campo {extra}": "The form doesn't ask for the field {extra}",
   "Falta el campo obligatorio: {name}": "A required field is missing: {name}",
   "El título debe ser texto": "The title must be text",
+  "La configuración de la propiedad no es JSON": "The property settings are not JSON",
+  "La configuración de la propiedad debe ser un objeto": "The property settings must be an object",
+  "La configuración no admite «{key}»": 'The settings do not accept "{key}"',
+  "Colores o grupos no válidos": "Invalid colors or groups",
+  "«status» debe ser verdadero o falso": '"status" must be true or false',
+  "El valor no es JSON": "The value is not JSON",
+  "Valor no válido para esta propiedad": "Invalid value for this property",
+  "Un valor vacío no se guarda": "An empty value is not stored",
+  "La configuración de la vista no es JSON": "The view settings are not JSON",
+  "No se pudo sincronizar: {e}": "Couldn't sync: {e}",
+  "La sincronización se alargó demasiado y se cortó":
+    "The sync went on for too long and was cut off",
+  "El otro aparato ha repetido el saludo": "The other device greeted twice",
+  "El otro aparato ha mandado cambios que no se le habían pedido":
+    "The other device sent changes that were not asked for",
+  "El otro aparato ha mandado un lote demasiado grande":
+    "The other device sent a batch that is too big",
+  "El otro aparato no ha empezado con el saludo":
+    "The other device did not start with the greeting",
+  "Los dos aparatos necesitan la misma versión de la app: actualiza la del que la tenga más antigua":
+    "Both devices need the same version of the app: update the one with the older version",
+  "Se ha conectado el propio aparato": "This very device connected to itself",
+  "Ese aparato no está emparejado": "That device is not paired",
 };

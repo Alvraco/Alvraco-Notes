@@ -14,12 +14,17 @@ mod db;
 mod families;
 mod fsprivate;
 mod history;
+#[allow(dead_code)] // `Clock::observe` and `MAX_DRIFT_MS` wait for the apply step
+mod hlc;
 mod ics;
 mod lang;
 mod maps;
 mod notifications;
 mod search;
 mod secret;
+mod sync;
+mod sync_apply;
+mod sync_session;
 mod tasks;
 mod trash;
 mod validate;

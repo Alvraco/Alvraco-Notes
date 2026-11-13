@@ -145,7 +145,7 @@ fn take_log(conn: &Connection) -> Step {
     step
 }
 
-fn ident(name: &str) -> String {
+pub(crate) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -168,7 +168,7 @@ fn install(conn: &Connection) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare(
             "SELECT name FROM main.sqlite_master
              WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'page\\_search%' ESCAPE '\\'
-               AND name <> 'page_embeddings'",
+               AND name NOT LIKE 'sync\\_%' ESCAPE '\\' AND name <> 'page_embeddings'",
         )?;
         let names = stmt.query_map([], |r| r.get(0))?;
         names.collect::<rusqlite::Result<_>>()?
@@ -211,6 +211,7 @@ fn install(conn: &Connection) -> rusqlite::Result<()> {
 impl Db {
     pub fn new(conn: Connection) -> rusqlite::Result<Self> {
         install(&conn)?;
+        crate::sync::install_capture(&conn)?;
         Ok(Db {
             conn: Mutex::new(conn),
             stacks: Mutex::new(Stacks::default()),
