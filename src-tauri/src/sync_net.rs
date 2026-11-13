@@ -33,6 +33,9 @@ pub(crate) const SYNC_ALPN: &[u8] = b"albaro-notes/sync/1";
 pub(crate) const PAIR_ALPN: &[u8] = b"albaro-notes/pair/1";
 /// The biggest message: a row may be 32 MiB (`sync::LIMITS`) and is escaped inside the JSON.
 const MAX_FRAME: usize = 72 * 1024 * 1024;
+/// A pairing message is a few hundred bytes. Anyone on the network can open a pairing connection, so it gets a
+/// small limit: nothing big is allocated for a device that has not proved anything.
+const PAIR_FRAME_MAX: usize = 4 * 1024;
 /// Without a message for this long, the other device is given up on.
 const IDLE: Duration = Duration::from_secs(60);
 const SESSION_MAX: Duration = Duration::from_secs(30 * 60);
@@ -191,14 +194,14 @@ async fn fill(recv: &mut RecvStream, buf: &mut [u8]) -> Result<bool, String> {
     Ok(true)
 }
 
-async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, wait: Duration) -> Result<Option<T>, String> {
+async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, wait: Duration, max: usize) -> Result<Option<T>, String> {
     let silent = || "El otro aparato no responde".to_string();
     let mut head = [0u8; 4];
     if !timeout(wait, fill(recv, &mut head)).await.map_err(|_| silent())?? {
         return Ok(None);
     }
     let len = usize::try_from(u32::from_be_bytes(head)).unwrap_or(usize::MAX);
-    if len > MAX_FRAME {
+    if len > max {
         return Err("El otro aparato ha mandado un mensaje demasiado grande".to_string());
     }
     let mut body = vec![0u8; len];
@@ -240,6 +243,10 @@ struct Offer {
 pub(crate) struct Paired {
     pub id: String,
     pub name: String,
+}
+
+fn window_open(offer: &Mutex<Option<Offer>>) -> bool {
+    offer.lock().is_ok_and(|o| o.as_ref().is_some_and(|o| Instant::now() < o.until && o.tries < PAIR_TRIES))
 }
 
 pub(crate) struct Node<H: Host> {
@@ -305,9 +312,7 @@ impl<H: Host> Node<H> {
 
     /// Whether a pairing code is out and still good.
     pub fn pairing_open(&self) -> bool {
-        self.offer
-            .lock()
-            .is_ok_and(|o| o.as_ref().is_some_and(|o| Instant::now() < o.until && o.tries < PAIR_TRIES))
+        window_open(&self.offer)
     }
 
     async fn handle(host: &H, offer: &Mutex<Option<Offer>>, name: &str, conn: Connection) -> Result<(), String> {
@@ -367,6 +372,11 @@ impl<H: Host> Node<H> {
     }
 
     async fn answer_pairing(host: &H, offer: &Mutex<Option<Offer>>, name: &str, conn: &Connection) -> Result<(), String> {
+        // Nobody is being paired: nothing is read from a device that has not proved anything.
+        if !window_open(offer) {
+            conn.close(3u32.into(), b"pairing is closed");
+            return Ok(());
+        }
         let (mut send, mut recv) = timeout(CONNECT, conn.accept_bi())
             .await
             .map_err(|_| "El otro aparato no responde".to_string())?
@@ -376,7 +386,7 @@ impl<H: Host> Node<H> {
             device,
             name: other,
             addrs,
-        }) = read_frame(&mut recv, Duration::from_secs(10)).await?
+        }) = read_frame(&mut recv, Duration::from_secs(10), PAIR_FRAME_MAX).await?
         else {
             return Ok(());
         };
@@ -445,7 +455,7 @@ impl<H: Host> Node<H> {
             },
         )
         .await?;
-        let answer: Option<PairMsg> = read_frame(&mut recv, Duration::from_secs(10)).await?;
+        let answer: Option<PairMsg> = read_frame(&mut recv, Duration::from_secs(10), PAIR_FRAME_MAX).await?;
         let result = match answer {
             Some(PairMsg::Accept { device, name }) => {
                 let name = clean_name(&name)?;
@@ -520,7 +530,7 @@ async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str
         if wait.is_zero() {
             return Err("La sincronización se alargó demasiado y se cortó".to_string());
         }
-        let Some(msg) = read_frame::<Msg>(&mut recv, wait).await? else {
+        let Some(msg) = read_frame::<Msg>(&mut recv, wait, MAX_FRAME).await? else {
             return Err("El otro aparato cortó la conexión".to_string());
         };
         if msg == Msg::Bye {
@@ -783,6 +793,44 @@ mod tests {
             let err = c.sync_with(&device(&ha)).await.unwrap_err();
             assert!(!err.is_empty(), "{err}");
             for n in [a, b, c] {
+                n.stop().await;
+            }
+        });
+    }
+
+    /// Anyone on the network can open a pairing connection: a message that claims to be big is refused when its
+    /// length is read, without waiting for (or allocating) the rest, and with no window open nothing is read.
+    #[test]
+    fn a_stranger_cannot_make_pairing_read_or_allocate_much() {
+        let (ha, hc) = (host(), host());
+        run(async {
+            let (a, c) = (node(&ha, "A").await, node(&hc, "C").await);
+            let _code = a.offer_pairing().await.unwrap();
+            let mut target = EndpointAddr::new(a.id());
+            for addr in a.own_addrs().await.unwrap() {
+                target = target.with_ip_addr(addr);
+            }
+            let conn = connect(&c.endpoint, target.clone(), PAIR_ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            // «a message of a megabyte follows», and then only a few bytes
+            send.write_all(&(1024u32 * 1024).to_be_bytes()).await.unwrap();
+            send.write_all(b"{\"kind\":").await.unwrap();
+            let started = Instant::now();
+            // a refused message ends the conversation: the answer is the end of the stream, not a reply
+            let answer: Result<Option<PairMsg>, String> = read_frame(&mut recv, Duration::from_secs(8), PAIR_FRAME_MAX).await;
+            assert!(started.elapsed() < Duration::from_secs(4), "the length was refused at once, not after waiting for the body");
+            assert!(!matches!(answer, Ok(Some(_))));
+            assert!(peers(&ha).is_empty());
+
+            // window shut: the connection is closed before anything is read
+            a.cancel_pairing();
+            let conn = connect(&c.endpoint, target, PAIR_ALPN).await.unwrap();
+            // nothing is sent: a window that is shut does not even wait for the stranger to speak
+            let (_send, mut recv) = conn.open_bi().await.unwrap();
+            let started = Instant::now();
+            let _: Result<Option<PairMsg>, String> = read_frame(&mut recv, Duration::from_secs(8), PAIR_FRAME_MAX).await;
+            assert!(started.elapsed() < Duration::from_secs(4), "closed at once");
+            for n in [a, c] {
                 n.stop().await;
             }
         });
