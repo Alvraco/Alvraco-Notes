@@ -115,7 +115,7 @@ export function AppMenu({
     {
       id: "file",
       label: t("Archivo"),
-      items: ["new-page", "new-database", "import-files", "import-folder"].flatMap(byId),
+      items: ["new-page", "new-database", "import-files", "import-folder", "sync"].flatMap(byId),
     },
     { id: "edit", label: t("Editar"), items: ["undo", "redo"].flatMap(byId) },
     {

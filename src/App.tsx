@@ -23,6 +23,7 @@ import {
   Redo2,
   Sparkles,
   Sun,
+  ArrowLeftRight,
   Trash2,
   Type,
   Undo2,
@@ -59,6 +60,8 @@ import {
 import { AppMenu } from "./components/AppMenu";
 import { ConfirmHost } from "./components/ConfirmHost";
 import { TrashDialog } from "./components/TrashDialog";
+import { SyncDialog } from "./components/SyncDialog";
+import { onSyncChanged } from "./lib/sync-client.ts";
 import { askConfirm } from "./lib/confirm";
 import { emitAnyDatabaseChange } from "./lib/database-bus";
 import { countBelow } from "./lib/page-links";
@@ -246,6 +249,20 @@ function App() {
     void listPages().then(setPages);
     emitAnyDatabaseChange();
   }, []);
+
+  // Syncing with another device: the dialog, and what to read again when something arrives from the other one.
+  const [syncOpen, setSyncOpen] = useState(false);
+  const closeSync = useCallback(() => setSyncOpen(false), []);
+  useBackLayer(syncOpen, closeSync);
+  useEffect(
+    // Not drawn anew (`epoch`): the person may be typing, and the open page keeps its text.
+    () =>
+      onSyncChanged(() => {
+        void listPages().then(setPages);
+        emitAnyDatabaseChange();
+      }),
+    [],
+  );
 
   // Ctrl+Z / Ctrl+Shift+Z (and Ctrl+Y): the history of everything the app writes except the text of pages (that
   // has the editor's own). After a step the page list is read again, every database view reloads and the views
@@ -455,6 +472,13 @@ function App() {
       icon: Redo2,
       hint: t("Ctrl+Shift+Z"),
       run: () => void travel(true),
+    },
+    {
+      id: "sync",
+      label: t("Sincronización con otro aparato"),
+      keywords: t("sincronizar emparejar móvil ordenador teléfono red local copia"),
+      icon: ArrowLeftRight,
+      run: () => setSyncOpen(true),
     },
     {
       id: "trash",
@@ -783,6 +807,16 @@ function App() {
       />
       {searchOpen && <SearchModal commands={commands} onOpen={openPage} onClose={closeSearch} />}
       {trashOpen && <TrashDialog onClose={closeTrash} onRestored={handleRestored} />}
+      {syncOpen && (
+        <SyncDialog
+          onClose={closeSync}
+          onSynced={() => {
+            void listPages().then(setPages);
+            emitAnyDatabaseChange();
+            setEpoch((n) => n + 1);
+          }}
+        />
+      )}
       <ConfirmHost />
       <ImportHost onDone={handleImported} />
       <UpdateBanner />

@@ -1331,4 +1331,49 @@ export const en: Record<string, string> = {
   "Bajar el bloque": "Move the block down",
   "Quitar sangría": "Outdent",
   Sangría: "Indent",
+  "Sincronización con otro aparato": "Sync with another device",
+  "sincronizar emparejar móvil ordenador teléfono red local copia":
+    "sync pair phone computer mobile local network copy",
+  Sincronización: "Sync",
+  "Sincroniza tus notas, tareas y calendario entre tus propios aparatos (por ejemplo, el ordenador y el móvil) por la red local y sin servidores. Los dos tienen que estar en la misma red Wi-Fi y con la app abierta.":
+    "Sync your notes, tasks and calendar between your own devices (for example, your computer and your phone) over the local network, with no servers. Both need to be on the same Wi-Fi network with the app open.",
+  "Sincronizado: {n} cambios recibidos.": "Synced: {n} changes received.",
+  "Ya estaba todo al día.": "Everything was already up to date.",
+  "{n} archivos recibidos.": "{n} files received.",
+  "{n} cambios no válidos se descartaron.": "{n} invalid changes were discarded.",
+  "{n} archivos no estaban en el otro aparato.": "{n} files were not on the other device.",
+  "{n} datos no viajaron por ser demasiado grandes.":
+    "{n} items were not sent because they were too big.",
+  "Emparejado: ya se ve el otro aparato en la lista.":
+    "Paired: the other device now shows in the list.",
+  "Código copiado.": "Code copied.",
+  "Emparejado con «{name}».": 'Paired with "{name}".',
+  "¿Olvidar «{name}»?": 'Forget "{name}"?',
+  "El otro aparato se queda con lo que ya tiene; esto solo deja de sincronizarlos. Para volver a hacerlo hay que emparejarlos otra vez.":
+    "The other device keeps what it already has; this only stops syncing them. To sync again they have to be paired again.",
+  "Olvidar el aparato": "Forget the device",
+  "Activar la sincronización": "Turn on syncing",
+  "Nombre de este aparato": "This device's name",
+  "Emparejar con otro aparato": "Pair with another device",
+  "En uno de los dos pulsa «Mostrar un código» y escribe ese código en el otro. El código vale 2 minutos y un solo uso.":
+    'On one of them press "Show a code" and type that code on the other. The code is good for 2 minutes and one use.',
+  "Código de emparejamiento": "Pairing code",
+  "Copiar el código": "Copy the code",
+  "Mostrar un código": "Show a code",
+  "Código del otro aparato": "The other device's code",
+  "Emparejando…": "Pairing…",
+  Emparejar: "Pair",
+  "Aparatos emparejados": "Paired devices",
+  "Todavía no hay ninguno.": "There are none yet.",
+  "Última sincronización: {when}": "Last synced: {when}",
+  "Nunca se ha sincronizado": "Never synced",
+  "Este aparato no sabe dónde está el otro: empieza la sincronización desde el otro.":
+    "This device doesn't know where the other one is: start the sync from the other one.",
+  "Sincronizando…": "Syncing…",
+  "Sincronizar ahora": "Sync now",
+  Olvidar: "Forget",
+  "Un aparato emparejado recibe todo lo que hay en esta app: empareja solo aparatos tuyos.":
+    "A paired device receives everything in this app: only pair devices of yours.",
+  "En el móvil, deja la app abierta y en primer plano mientras sincroniza.":
+    "On a phone, keep the app open and in the foreground while it syncs.",
 };

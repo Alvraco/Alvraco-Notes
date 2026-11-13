@@ -1,0 +1,330 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { askConfirm, pendingQuestion } from "../lib/confirm";
+import {
+  syncCancelPairing,
+  syncForget,
+  syncNow,
+  syncOfferPairing,
+  syncPair,
+  syncSetEnabled,
+  syncSetName,
+  syncStatus,
+  type SyncPeer,
+  type SyncStatus,
+  type SyncSummary,
+} from "../lib/sync-client.ts";
+import { locale, t } from "../lib/i18n.ts";
+import { isMobile } from "../lib/viewport.ts";
+import "./sync-dialog.css";
+
+// SQLite's `datetime('now')` is UTC without a zone mark.
+const when = (utc: string) =>
+  new Date(`${utc.replace(" ", "T")}Z`).toLocaleString(locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
+/** What a sync did, in a line (and what did not go well, if anything). */
+function describe(s: SyncSummary): string[] {
+  const lines = [
+    s.applied + s.files > 0
+      ? t("Sincronizado: {n} cambios recibidos.", { n: s.applied })
+      : t("Ya estaba todo al día."),
+  ];
+  if (s.files > 0) lines.push(t("{n} archivos recibidos.", { n: s.files }));
+  if (s.rejected + s.dropped > 0)
+    lines.push(t("{n} cambios no válidos se descartaron.", { n: s.rejected + s.dropped }));
+  if (s.filesMissing > 0)
+    lines.push(t("{n} archivos no estaban en el otro aparato.", { n: s.filesMissing }));
+  if (s.oversized + s.filesRefused > 0)
+    lines.push(
+      t("{n} datos no viajaron por ser demasiado grandes.", { n: s.oversized + s.filesRefused }),
+    );
+  return lines;
+}
+
+/**
+ * Syncing with another device of the same person, over the local network and without servers. Off until turned
+ * on. Pairing: one device shows a code (two minutes, one use) and the other types it in. Everything is decided in
+ * Rust (`sync_service.rs`); this only asks and shows what it answers.
+ */
+export function SyncDialog({
+  onClose,
+  onSynced,
+}: {
+  onClose: () => void;
+  /** A sync started from here brought changes: the views need drawing anew. */
+  onSynced: () => void;
+}) {
+  const [status, setStatus] = useState<SyncStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string[]>([]);
+  const [code, setCode] = useState<string | null>(null);
+  const [typed, setTyped] = useState("");
+  // the name being typed (null: the saved one), saved when the field is left: a half-typed name is not a name
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const peersWhenOffered = useRef(0);
+  const codeRef = useRef<HTMLTextAreaElement>(null);
+
+  const refresh = useCallback(() => {
+    syncStatus()
+      .then((s) => {
+        setStatus(s);
+        // a code that was used or has expired is no longer there
+        if (!s.pairingOpen) {
+          setCode((current) => {
+            if (current && s.peers.length > peersWhenOffered.current)
+              setNotice([t("Emparejado: ya se ve el otro aparato en la lista.")]);
+            return null;
+          });
+        }
+      })
+      .catch((e) => setError(String(e)));
+  }, []);
+  useEffect(refresh, [refresh]);
+  // while the dialog is open, the other device can pair at any moment
+  useEffect(() => {
+    const timer = window.setInterval(refresh, 2000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !pendingQuestion() && onClose();
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  /** One action at a time: its refusal is shown, not lost, and the state is read again. */
+  const run = async (label: string, action: () => Promise<void>) => {
+    setError(null);
+    setNotice([]);
+    setBusy(label);
+    try {
+      await action();
+    } catch (e) {
+      setError(String(e));
+    }
+    setBusy(null);
+    refresh();
+  };
+
+  const toggle = (enabled: boolean) =>
+    run("enable", async () => {
+      await syncSetEnabled(enabled);
+      if (!enabled) setCode(null);
+    });
+
+  const offer = () =>
+    run("offer", async () => {
+      peersWhenOffered.current = status?.peers.length ?? 0;
+      setCode(await syncOfferPairing());
+    });
+
+  const cancelOffer = () =>
+    run("cancel", async () => {
+      await syncCancelPairing();
+      setCode(null);
+    });
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code ?? "");
+      setNotice([t("Código copiado.")]);
+    } catch {
+      // no clipboard here: the code is selected for the person to copy
+      codeRef.current?.select();
+    }
+  };
+
+  const pair = () =>
+    run("pair", async () => {
+      const paired = await syncPair(typed);
+      setTyped("");
+      setNotice([t("Emparejado con «{name}».", { name: paired.name })]);
+    });
+
+  const sync = (peer: SyncPeer) =>
+    run(`sync:${peer.id}`, async () => {
+      const summary = await syncNow(peer.id);
+      setNotice(describe(summary));
+      if (summary.applied + summary.files > 0) onSynced();
+    });
+
+  const forget = async (peer: SyncPeer) => {
+    const ok = await askConfirm({
+      title: t("¿Olvidar «{name}»?", { name: peer.name }),
+      detail: t(
+        "El otro aparato se queda con lo que ya tiene; esto solo deja de sincronizarlos. Para volver a hacerlo hay que emparejarlos otra vez.",
+      ),
+      confirmLabel: t("Olvidar el aparato"),
+    });
+    if (ok) await run("forget", () => syncForget(peer.id));
+  };
+
+  const commitName = () => {
+    const next = (draft ?? "").trim();
+    setDraft(null);
+    if (status && next && next !== status.name) void run("name", () => syncSetName(next));
+  };
+
+  return (
+    <div className="sync-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="sync-dialog" role="dialog" aria-modal="true" aria-label={t("Sincronización")}>
+        <div className="sync-head">
+          <h3>{t("Sincronización")}</h3>
+          <button type="button" className="sync-close" onClick={onClose} aria-label={t("Cerrar")}>
+            <X size={16} />
+          </button>
+        </div>
+        <p className="sync-note">
+          {t(
+            "Sincroniza tus notas, tareas y calendario entre tus propios aparatos (por ejemplo, el ordenador y el móvil) por la red local y sin servidores. Los dos tienen que estar en la misma red Wi-Fi y con la app abierta.",
+          )}
+        </p>
+        {error && (
+          <p className="sync-error" role="alert">
+            {error}
+          </p>
+        )}
+        {notice.length > 0 && (
+          <div className="sync-notice" role="status">
+            {notice.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+          </div>
+        )}
+        {status && (
+          <>
+            <label className="sync-row">
+              <input
+                type="checkbox"
+                checked={status.enabled}
+                onChange={(e) => void toggle(e.target.checked)}
+              />
+              {t("Activar la sincronización")}
+            </label>
+            {status.enabled && (
+              <>
+                <label className="sync-row sync-field">
+                  {t("Nombre de este aparato")}
+                  <input
+                    type="text"
+                    value={draft ?? status.name}
+                    maxLength={64}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onBlur={commitName}
+                    onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                  />
+                </label>
+
+                <h4>{t("Emparejar con otro aparato")}</h4>
+                <p className="sync-note">
+                  {t(
+                    "En uno de los dos pulsa «Mostrar un código» y escribe ese código en el otro. El código vale 2 minutos y un solo uso.",
+                  )}
+                </p>
+                {code ? (
+                  <div className="sync-code">
+                    <textarea
+                      ref={codeRef}
+                      readOnly
+                      rows={4}
+                      value={code}
+                      aria-label={t("Código de emparejamiento")}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                    <div className="sync-actions">
+                      <button type="button" onClick={() => void copy()}>
+                        {t("Copiar el código")}
+                      </button>
+                      <button type="button" onClick={() => void cancelOffer()}>
+                        {t("Cancelar")}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="sync-actions">
+                    <button type="button" disabled={busy !== null} onClick={() => void offer()}>
+                      {t("Mostrar un código")}
+                    </button>
+                  </div>
+                )}
+                <div className="sync-row sync-field">
+                  <input
+                    type="text"
+                    value={typed}
+                    readOnly={busy === "pair"}
+                    placeholder={t("Código del otro aparato")}
+                    aria-label={t("Código del otro aparato")}
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => setTyped(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && typed.trim() && void pair()}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy !== null || !typed.trim()}
+                    onClick={() => void pair()}
+                  >
+                    {busy === "pair" ? t("Emparejando…") : t("Emparejar")}
+                  </button>
+                </div>
+
+                <h4>{t("Aparatos emparejados")}</h4>
+                {status.peers.length === 0 && (
+                  <p className="sync-none">{t("Todavía no hay ninguno.")}</p>
+                )}
+                <ul className="sync-list">
+                  {status.peers.map((peer) => (
+                    <li key={peer.id}>
+                      <span className="sync-text">
+                        <span className="sync-title">{peer.name}</span>
+                        <span className="sync-meta">
+                          {peer.lastSync
+                            ? t("Última sincronización: {when}", { when: when(peer.lastSync) })
+                            : t("Nunca se ha sincronizado")}
+                        </span>
+                        {!peer.canStart && (
+                          <span className="sync-meta">
+                            {t(
+                              "Este aparato no sabe dónde está el otro: empieza la sincronización desde el otro.",
+                            )}
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy !== null || !peer.canStart}
+                        onClick={() => void sync(peer)}
+                      >
+                        {busy === `sync:${peer.id}` ? t("Sincronizando…") : t("Sincronizar ahora")}
+                      </button>
+                      <button
+                        type="button"
+                        className="sync-forget"
+                        disabled={busy !== null}
+                        onClick={() => void forget(peer)}
+                      >
+                        {t("Olvidar")}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <p className="sync-note">
+                  {t(
+                    "Un aparato emparejado recibe todo lo que hay en esta app: empareja solo aparatos tuyos.",
+                  )}
+                  {isMobile &&
+                    " " +
+                      t("En el móvil, deja la app abierta y en primer plano mientras sincroniza.")}
+                </p>
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
