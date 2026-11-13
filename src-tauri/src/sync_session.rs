@@ -12,6 +12,9 @@
 //!    (`sync_apply::apply`, one transaction) and, while there is more, asks again from where the batch ended;
 //! 4. it is done when each has received everything and served everything.
 //!
+//! Between 3 and the apply, the files a batch names that the receiver does not have are brought first (`Need` /
+//! `File` / `Gone`, see `sync_files`): the rows of a batch are not applied until the files they point at are in.
+//!
 //! The cursor is saved after a batch is applied and **only when nothing it carried is left waiting for a row that
 //! has not arrived** (otherwise a session cut off there would lose that row): a session that is cut off, or
 //! fails, starts again where the last good batch ended, and what it repeats is harmless (applying is idempotent).
@@ -22,12 +25,13 @@
 //! With a third device the rows it forwards from the other would be behind the cursor and never arrive: syncing
 //! is for two devices (a pair) for now.
 
-#![allow(dead_code)] // waits for the network transport
-
 use crate::sync::{export_batch, Batch, Change, Cursor, LIMITS};
 use crate::sync_apply::{apply, Peer};
+use crate::sync_files::{self, Incoming, Progress, Served};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 
 /// Changes with the protocol; the other device must speak the same.
 pub(crate) const PROTOCOL: u32 = 1;
@@ -47,10 +51,30 @@ pub(crate) enum Msg {
         after: Option<Cursor>,
     },
     Batch(Batch),
+    /// «Send me this attachment, from this byte on».
+    Need {
+        file: String,
+        offset: u64,
+    },
+    /// A chunk of an attachment (`data` is base64) and the size of the whole file.
+    File {
+        file: String,
+        offset: u64,
+        total: u64,
+        data: String,
+    },
+    /// «I have nothing more to ask»: the transport ends the connection when both have said it (a device that is
+    /// done may still be asked for files).
+    Bye,
+    /// «I do not have it».
+    Gone {
+        file: String,
+    },
 }
 
 /// What a session did, for the interface to tell.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
     pub applied: u32,
     /// Changes that were not newer than what this device has.
@@ -61,11 +85,19 @@ pub(crate) struct Summary {
     pub dropped: u32,
     /// Rows the other device did not send for being too big.
     pub oversized: u32,
+    /// Attachments brought from the other device.
+    pub files: u32,
+    /// Attachments the other device did not have either.
+    pub files_missing: u32,
+    /// Attachments left out for being bigger than an attachment may be, or past the limit per batch.
+    pub files_refused: u32,
 }
 
 pub(crate) struct Session {
     me: String,
     schema: i64,
+    /// The attachments folder.
+    files: PathBuf,
     peer: Option<String>,
     /// Where the last good batch ended: saved in `sync_peers`.
     committed: Option<Cursor>,
@@ -79,16 +111,21 @@ pub(crate) struct Session {
     received_all: bool,
     served_all: bool,
     messages: u32,
+    /// A batch received whose files are being brought; it is applied when they are all in.
+    held: Option<Batch>,
+    wanted: VecDeque<String>,
+    incoming: Option<Incoming>,
     pub summary: Summary,
 }
 
 impl Session {
-    pub fn new(conn: &Connection) -> Result<Self, String> {
+    pub fn new(conn: &Connection, files: PathBuf) -> Result<Self, String> {
         Ok(Session {
             me: crate::sync::device_id(conn).map_err(|e| format!("No se pudo sincronizar: {e}"))?,
             schema: conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .map_err(|e| format!("No se pudo sincronizar: {e}"))?,
+            files,
             peer: None,
             committed: None,
             ahead: None,
@@ -98,6 +135,9 @@ impl Session {
             received_all: false,
             served_all: false,
             messages: 0,
+            held: None,
+            wanted: VecDeque::new(),
+            incoming: None,
             summary: Summary::default(),
         })
     }
@@ -141,6 +181,7 @@ impl Session {
         };
         match msg {
             Msg::Hello { .. } => Err("El otro aparato ha repetido el saludo".to_string()),
+            Msg::Bye => Ok(vec![]),
             Msg::Want { after } => {
                 self.seen = after.clone();
                 let batch = export_batch(conn, after.as_ref(), LIMITS, Some(&peer)).map_err(|e| format!("No se pudo sincronizar: {e}"))?;
@@ -156,39 +197,93 @@ impl Session {
                 }
                 self.asked = false;
                 self.summary.oversized += batch.oversized;
-                let mut changes = std::mem::take(&mut self.waiting);
-                changes.extend(batch.changes);
-                let report = apply(
-                    conn,
-                    changes,
-                    Some(&Peer {
-                        device: &peer,
-                        seen: self.seen.as_ref(),
-                    }),
-                )
-                .map_err(|e| format!("No se pudo sincronizar: {e}"))?;
-                self.summary.applied += report.applied;
-                self.summary.older += report.older;
-                self.summary.rejected += report.rejected;
-                self.waiting = report.pending;
-                self.ahead = batch.next.or(self.ahead.take());
-                if batch.more {
-                    if self.waiting.is_empty() {
-                        self.committed = self.ahead.clone();
-                        self.save_cursor(conn, &peer)?;
+                let (wanted, skipped) = sync_files::missing(&self.files, &batch.changes);
+                self.summary.files_refused += skipped;
+                self.wanted = wanted.into();
+                self.held = Some(batch);
+                self.next_file(conn, &peer)
+            }
+            Msg::Need { file, offset } => Ok(vec![match sync_files::serve(&self.files, &file, offset)? {
+                Served::Chunk { total, data } => Msg::File {
+                    file,
+                    offset,
+                    total,
+                    data: sync_files::encode(&data),
+                },
+                Served::Gone => Msg::Gone { file },
+            }]),
+            Msg::File { file, offset, total, data } => {
+                let Some(incoming) = self.incoming.as_mut().filter(|i| i.name == file) else {
+                    return Err("El otro aparato ha mandado un archivo que no se le había pedido".to_string());
+                };
+                match incoming.push(offset, total, &sync_files::decode(&data)?)? {
+                    Progress::More => Ok(vec![Msg::Need { file, offset: incoming.offset() }]),
+                    done => {
+                        self.incoming = None;
+                        match done {
+                            Progress::Done => self.summary.files += 1,
+                            _ => self.summary.files_refused += 1,
+                        }
+                        self.next_file(conn, &peer)
                     }
-                    self.asked = true;
-                    return Ok(vec![Msg::Want { after: self.ahead.clone() }]);
                 }
-                // the end of what the other device has: a row still waiting for another will not be helped by more
-                self.summary.dropped += u32::try_from(self.waiting.len()).unwrap_or(u32::MAX);
-                self.waiting.clear();
-                self.committed = self.ahead.clone();
-                self.save_cursor(conn, &peer)?;
-                self.received_all = true;
-                Ok(vec![])
+            }
+            Msg::Gone { file } => {
+                if self.incoming.as_ref().is_none_or(|i| i.name != file) {
+                    return Err("El otro aparato ha mandado un archivo que no se le había pedido".to_string());
+                }
+                self.incoming = None;
+                self.summary.files_missing += 1;
+                self.next_file(conn, &peer)
             }
         }
+    }
+
+    /// Asks for the next file the held batch needs; when there is none left, applies the batch.
+    fn next_file(&mut self, conn: &Connection, peer: &str) -> Result<Vec<Msg>, String> {
+        if let Some(file) = self.wanted.pop_front() {
+            self.incoming = Some(Incoming::new(&self.files, &file)?);
+            return Ok(vec![Msg::Need { file, offset: 0 }]);
+        }
+        match self.held.take() {
+            Some(batch) => self.settle(conn, peer, batch),
+            None => Ok(vec![]),
+        }
+    }
+
+    /// Applies a batch (its files are in) and says what to do next.
+    fn settle(&mut self, conn: &Connection, peer: &str, batch: Batch) -> Result<Vec<Msg>, String> {
+        let mut changes = std::mem::take(&mut self.waiting);
+        changes.extend(batch.changes);
+        let report = apply(
+            conn,
+            changes,
+            Some(&Peer {
+                device: peer,
+                seen: self.seen.as_ref(),
+            }),
+        )
+        .map_err(|e| format!("No se pudo sincronizar: {e}"))?;
+        self.summary.applied += report.applied;
+        self.summary.older += report.older;
+        self.summary.rejected += report.rejected;
+        self.waiting = report.pending;
+        self.ahead = batch.next.or(self.ahead.take());
+        if batch.more {
+            if self.waiting.is_empty() {
+                self.committed = self.ahead.clone();
+                self.save_cursor(conn, peer)?;
+            }
+            self.asked = true;
+            return Ok(vec![Msg::Want { after: self.ahead.clone() }]);
+        }
+        // the end of what the other device has: a row still waiting for another will not be helped by more
+        self.summary.dropped += u32::try_from(self.waiting.len()).unwrap_or(u32::MAX);
+        self.waiting.clear();
+        self.committed = self.ahead.clone();
+        self.save_cursor(conn, peer)?;
+        self.received_all = true;
+        Ok(vec![])
     }
 
     /// The first message must be the hello of a device we know.
@@ -225,6 +320,15 @@ mod tests {
     use crate::{boards, calendar, databases, db, tasks};
     use serde_json::{json, Value};
     use std::collections::VecDeque;
+
+    /// A session whose attachments folder is somewhere that does not exist (until a file arrives).
+    fn session(conn: &Connection) -> Result<Session, String> {
+        Session::new(conn, scratch())
+    }
+
+    fn scratch() -> PathBuf {
+        std::env::temp_dir().join(format!("albaro-sync-{}", uuid::Uuid::new_v4()))
+    }
 
     fn device() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -267,7 +371,13 @@ mod tests {
     /// Two sessions talking through two queues of JSON texts (as the network will carry them), `cut` messages
     /// in all and then the connection drops (`None`: until both are done). Returns whether both finished.
     fn talk(a: &Connection, b: &Connection, cut: Option<usize>) -> Result<(bool, Summary, Summary), String> {
-        let (mut sa, mut sb) = (Session::new(a)?, Session::new(b)?);
+        talk_in((a, scratch()), (b, scratch()), cut)
+    }
+
+    /// The same with the attachments folder of each device.
+    fn talk_in(a: (&Connection, PathBuf), b: (&Connection, PathBuf), cut: Option<usize>) -> Result<(bool, Summary, Summary), String> {
+        let ((a, dir_a), (b, dir_b)) = (a, b);
+        let (mut sa, mut sb) = (Session::new(a, dir_a)?, Session::new(b, dir_b)?);
         let mut to_a: VecDeque<String> = VecDeque::from([serde_json::to_string(&sb.hello()).unwrap()]);
         let mut to_b: VecDeque<String> = VecDeque::from([serde_json::to_string(&sa.hello()).unwrap()]);
         let mut carried = 0;
@@ -369,29 +479,29 @@ mod tests {
     fn a_session_refuses_what_it_should() {
         let (a, b, c) = (device(), device(), device());
         pair(&a, &b);
-        let hello = |conn: &Connection| Session::new(conn).unwrap().hello();
-        let mut sa = Session::new(&a).unwrap();
+        let hello = |conn: &Connection| session(conn).unwrap().hello();
+        let mut sa = session(&a).unwrap();
         // a stranger (not paired)
         assert_eq!(sa.receive(&a, hello(&c)).unwrap_err(), "Ese aparato no está emparejado");
         // the same device
-        let mut sa = Session::new(&a).unwrap();
+        let mut sa = session(&a).unwrap();
         assert!(sa.receive(&a, hello(&a)).is_err());
         // another version of the protocol or of the schema
         for (protocol, schema) in [(PROTOCOL + 1, 24), (PROTOCOL, 23)] {
-            let mut sa = Session::new(&a).unwrap();
+            let mut sa = session(&a).unwrap();
             let device = crate::sync::device_id(&b).unwrap();
             let err = sa.receive(&a, Msg::Hello { protocol, schema, device }).unwrap_err();
             assert!(err.contains("misma versión"), "{err}");
         }
         // anything before the hello, a second hello, changes nobody asked for, a batch that is too big
-        let mut sa = Session::new(&a).unwrap();
+        let mut sa = session(&a).unwrap();
         assert!(sa.receive(&a, Msg::Want { after: None }).is_err());
-        let mut sa = Session::new(&a).unwrap();
+        let mut sa = session(&a).unwrap();
         sa.receive(&a, hello(&b)).unwrap();
         assert!(sa.receive(&a, hello(&b)).is_err());
         sa.receive(&a, Msg::Batch(Batch::default())).unwrap(); // the one it asked for
         assert!(sa.receive(&a, Msg::Batch(Batch::default())).is_err(), "it asked once");
-        let mut sa = Session::new(&a).unwrap();
+        let mut sa = session(&a).unwrap();
         sa.receive(&a, hello(&b)).unwrap();
         let change = Change {
             tbl: "pages".into(),
@@ -406,7 +516,7 @@ mod tests {
         };
         assert!(sa.receive(&a, Msg::Batch(big)).is_err());
         // a peer that never stops is cut off
-        let mut sa = Session::new(&a).unwrap();
+        let mut sa = session(&a).unwrap();
         sa.receive(&a, hello(&b)).unwrap();
         sa.messages = MAX_MESSAGES - 1;
         sa.receive(&a, Msg::Want { after: None }).unwrap();
@@ -479,6 +589,243 @@ mod tests {
         sync(&a, &b);
         assert_eq!((pages(&a), pages(&b)), (2, 2), "no copy was made");
         assert_eq!(db::get_page_content(&a, &page).unwrap().unwrap(), doc("«b dos»"));
+    }
+
+    // ------------------------------------------------------------ attachments
+
+    fn bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    fn image_doc(file: &str) -> Value {
+        json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "una frase larga de corrido"}]}, {"type": "image", "attrs": {"file": file}}]})
+    }
+
+    /// Each device with its own attachments folder; they are removed when it is dropped.
+    struct Dirs(PathBuf, PathBuf);
+    impl Dirs {
+        fn new() -> Self {
+            Dirs(scratch(), scratch())
+        }
+    }
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// An image in a page text, a cover and a synced block made on one device are on the other afterwards, whole
+    /// (the big one in several chunks) and before the rows that name them; a second session brings nothing.
+    #[test]
+    fn the_files_a_batch_names_arrive_before_its_rows() {
+        let (a, b, dirs) = (device(), device(), Dirs::new());
+        pair(&a, &b);
+        let big = bytes(sync_files::CHUNK * 2 + 1000, 7);
+        let small = crate::attachments::store_bytes(&dirs.0, &bytes(10, 1), "png").unwrap();
+        let large = crate::attachments::store_bytes(&dirs.0, &big, "mp4").unwrap();
+        let empty = crate::attachments::store_bytes(&dirs.0, &[], "txt").unwrap();
+        let page = db::create_page(&a, None).unwrap().id;
+        db::save_page_content(&a, &page, &image_doc(&large.file)).unwrap();
+        let other = db::create_page(&a, None).unwrap().id;
+        db::set_page_cover(&a, &other, Some(&format!("image:{}", small.file))).unwrap();
+        let synced = uuid::Uuid::new_v4().to_string();
+        db::save_synced_block(&a, &synced, &json!({"type": "doc", "content": [{"type": "image", "attrs": {"file": empty.file}}]})).unwrap();
+
+        let (done, sa, sb) = talk_in((&a, dirs.0.clone()), (&b, dirs.1.clone()), None).unwrap();
+        assert!(done);
+        assert_eq!((sb.files, sb.files_missing, sb.files_refused, sb.rejected, sb.dropped), (3, 0, 0, 0, 0), "{sb:?}");
+        assert_eq!(sa.files, 0);
+        assert_eq!(std::fs::read(dirs.1.join(&large.file)).unwrap(), big);
+        assert_eq!(std::fs::read(dirs.1.join(&small.file)).unwrap(), bytes(10, 1));
+        assert!(dirs.1.join(&empty.file).is_file());
+        assert_eq!(leftovers(&dirs.1).len(), 3, "no temp files: {:?}", leftovers(&dirs.1));
+        assert_eq!(db::get_page_content(&b, &page).unwrap().unwrap(), image_doc(&large.file));
+        // everything is there: a second session asks for nothing
+        let (_, _, sb) = talk_in((&a, dirs.0.clone()), (&b, dirs.1.clone()), None).unwrap();
+        assert_eq!((sb.files, sb.applied), (0, 0));
+        sync(&a, &b);
+    }
+
+    /// A file the other device does not have is counted and the rows still arrive; one that is bigger than an
+    /// attachment may be is refused and kept out.
+    #[test]
+    fn a_file_that_is_gone_or_too_big_does_not_stop_the_rows() {
+        let (a, b, dirs) = (device(), device(), Dirs::new());
+        pair(&a, &b);
+        let gone = format!("{}.png", uuid::Uuid::new_v4());
+        let page = db::create_page(&a, None).unwrap().id;
+        db::save_page_content(&a, &page, &image_doc(&gone)).unwrap();
+        let (done, _, sb) = talk_in((&a, dirs.0.clone()), (&b, dirs.1.clone()), None).unwrap();
+        assert!(done);
+        assert_eq!((sb.files, sb.files_missing, sb.rejected), (0, 1, 0), "{sb:?}");
+        assert_eq!(db::get_page_content(&b, &page).unwrap().unwrap(), image_doc(&gone), "the text arrived anyway");
+        assert!(leftovers(&dirs.1).is_empty(), "{:?}", leftovers(&dirs.1));
+
+        // driven by hand, with two new devices: the other one says the file is over the limit
+        let (a, b) = (device(), device());
+        pair(&a, &b);
+        let mut sb = Session::new(&b, dirs.1.clone()).unwrap();
+        let name = format!("{}.bin", uuid::Uuid::new_v4());
+        let page = db::create_page(&a, None).unwrap().id;
+        db::save_page_content(&a, &page, &image_doc(&name)).unwrap();
+        let a_id = crate::sync::device_id(&a).unwrap();
+        sb.receive(
+            &b,
+            Msg::Hello {
+                protocol: PROTOCOL,
+                schema: sb.schema,
+                device: a_id,
+            },
+        )
+        .unwrap();
+        let batch = export_batch(&a, None, LIMITS, None).unwrap();
+        let reply = sb.receive(&b, Msg::Batch(batch)).unwrap();
+        assert!(matches!(&reply[..], [Msg::Need { file, offset: 0 }] if *file == name), "{reply:?}");
+        let over = Msg::File {
+            file: name.clone(),
+            offset: 0,
+            total: crate::attachments::MAX_ATTACHMENT_BYTES + 1,
+            data: String::new(),
+        };
+        sb.receive(&b, over).unwrap();
+        assert_eq!((sb.summary.files, sb.summary.files_refused), (0, 1));
+        assert!(!dirs.1.join(&name).exists());
+        assert!(leftovers(&dirs.1).is_empty(), "{:?}", leftovers(&dirs.1));
+    }
+
+    /// The device that serves files and the one that asks for them each refuse what they should.
+    #[test]
+    fn files_are_only_asked_for_and_given_by_name() {
+        let (a, b, dirs) = (device(), device(), Dirs::new());
+        pair(&a, &b);
+        std::fs::create_dir_all(&dirs.0).unwrap();
+        std::fs::write(dirs.0.join("secreto.txt"), "no").unwrap();
+        let b_id = crate::sync::device_id(&b).unwrap();
+        let a_id = crate::sync::device_id(&a).unwrap();
+        // not before the hello
+        let mut sa = Session::new(&a, dirs.0.clone()).unwrap();
+        assert!(sa.receive(&a, Msg::Need { file: "x.png".into(), offset: 0 }).is_err());
+        let mut sa = Session::new(&a, dirs.0.clone()).unwrap();
+        let schema = sa.schema;
+        sa.receive(
+            &a,
+            Msg::Hello {
+                protocol: PROTOCOL,
+                schema,
+                device: b_id,
+            },
+        )
+        .unwrap();
+        for bad in ["secreto.txt", "../secreto.txt", "..\\secreto.txt", "C:/x.png", "/etc/passwd", ""] {
+            let err = sa.receive(&a, Msg::Need { file: bad.into(), offset: 0 }).unwrap_err();
+            assert!(err.contains("nombre no válido"), "{bad}: {err}");
+        }
+        // a well-formed name this device does not have: «gone»
+        let name = format!("{}.png", uuid::Uuid::new_v4());
+        let reply = sa.receive(&a, Msg::Need { file: name.clone(), offset: 0 }).unwrap();
+        assert_eq!(reply, vec![Msg::Gone { file: name }]);
+        // past the end of a file
+        let info = crate::attachments::store_bytes(&dirs.0, b"abcd", "txt").unwrap();
+        assert!(sa
+            .receive(
+                &a,
+                Msg::Need {
+                    file: info.file.clone(),
+                    offset: 5
+                }
+            )
+            .is_err());
+        let reply = sa
+            .receive(
+                &a,
+                Msg::Need {
+                    file: info.file.clone(),
+                    offset: 4,
+                },
+            )
+            .unwrap();
+        assert!(matches!(reply[..], [Msg::File { total: 4, .. }]));
+
+        // a file nobody asked for, or not the one being brought, or out of order, or a chunk that is too big
+        let mut sb = Session::new(&b, dirs.1.clone()).unwrap();
+        sb.receive(
+            &b,
+            Msg::Hello {
+                protocol: PROTOCOL,
+                schema,
+                device: a_id,
+            },
+        )
+        .unwrap();
+        let chunk = |file: &str, offset: u64, total: u64, data: &[u8]| Msg::File {
+            file: file.into(),
+            offset,
+            total,
+            data: sync_files::encode(data),
+        };
+        assert!(sb.receive(&b, chunk(&info.file, 0, 4, b"abcd")).is_err(), "nothing was asked for");
+        assert!(sb.receive(&b, Msg::Gone { file: info.file.clone() }).is_err());
+        let page = db::create_page(&a, None).unwrap().id;
+        db::save_page_content(&a, &page, &image_doc(&info.file)).unwrap();
+        let batch = export_batch(&a, None, LIMITS, None).unwrap();
+        sb.receive(&b, Msg::Batch(batch)).unwrap();
+        let other = format!("{}.png", uuid::Uuid::new_v4());
+        assert!(sb.receive(&b, chunk(&other, 0, 4, b"abcd")).is_err(), "not the one being brought");
+        assert!(sb.receive(&b, chunk(&info.file, 2, 4, b"cd")).is_err(), "out of order");
+        assert!(sb.receive(&b, chunk(&info.file, 0, 2, b"abcd")).is_err(), "more than the size");
+        assert!(sb.receive(&b, chunk(&info.file, 0, 4, b"")).is_err(), "no progress");
+        let big = vec![0; sync_files::CHUNK + 1];
+        assert!(sb.receive(&b, chunk(&info.file, 0, 1 << 20, &big)).is_err(), "a chunk over the limit");
+        let not_base64 = Msg::File {
+            file: info.file.clone(),
+            offset: 0,
+            total: 4,
+            data: "no es base64!".into(),
+        };
+        assert!(sb.receive(&b, not_base64).is_err());
+        drop(sb);
+        assert!(leftovers(&dirs.1).iter().all(|n| !n.starts_with(".tmp-")), "{:?}", leftovers(&dirs.1));
+    }
+
+    /// A connection that drops while a file is coming leaves no half file and no temp file, the rows are not
+    /// applied (the cursor stays), and the next session brings it all.
+    #[test]
+    fn a_session_cut_in_the_middle_of_a_file_leaves_nothing_and_resumes() {
+        let (a, b, dirs) = (device(), device(), Dirs::new());
+        pair(&a, &b);
+        let big = bytes(sync_files::CHUNK * 3, 3);
+        let info = crate::attachments::store_bytes(&dirs.0, &big, "mp4").unwrap();
+        let page = db::create_page(&a, None).unwrap().id;
+        db::save_page_content(&a, &page, &image_doc(&info.file)).unwrap();
+        // every cut point, from the greeting to the end
+        let mut cuts = 0;
+        for cut in 0..30 {
+            let (done, ..) = talk_in((&a, dirs.0.clone()), (&b, dirs.1.clone()), Some(cut)).unwrap();
+            if done {
+                break;
+            }
+            cuts += 1;
+            let here = dirs.1.join(&info.file);
+            assert!(!here.exists() || std::fs::read(&here).unwrap() == big, "a name that exists is a whole file");
+            assert!(leftovers(&dirs.1).iter().all(|n| !n.starts_with(".tmp-")), "cut {cut}: {:?}", leftovers(&dirs.1));
+            if !here.exists() {
+                assert_eq!(db::get_page_content(&b, &page).unwrap(), None, "cut {cut}: the text must wait for its file");
+            }
+        }
+        assert!(cuts > 8, "the file came in chunks: {cuts}");
+        let (done, ..) = talk_in((&a, dirs.0.clone()), (&b, dirs.1.clone()), None).unwrap();
+        assert!(done);
+        assert_eq!(std::fs::read(dirs.1.join(&info.file)).unwrap(), big);
+        assert_eq!(db::get_page_content(&b, &page).unwrap().unwrap(), image_doc(&info.file));
     }
 
     /// A tiny generator, so that a seed gives the same run (the stamps still depend on the clock).

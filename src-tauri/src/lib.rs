@@ -24,6 +24,9 @@ mod search;
 mod secret;
 mod sync;
 mod sync_apply;
+mod sync_files;
+mod sync_net;
+mod sync_service;
 mod sync_session;
 mod tasks;
 mod trash;
@@ -91,6 +94,9 @@ pub fn run() {
             // a key an older version left in ai-config.json moves to the credential store
             ai::migrate_key(app.handle());
             app.manage(ai::AiState::default());
+            // Listens for the devices paired with this one, if the user turned syncing on (it is off until then).
+            app.manage(sync_service::SyncState::default());
+            sync_service::start(app.handle().clone());
             // the browser keeps the text typed into the app (search, cells…) unless told not to
             webview_privacy::forget_typed_text(app);
             // Tells of the entries of the calendar when their time comes.
@@ -107,6 +113,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::db_ping,
+            sync_service::sync_status,
+            sync_service::sync_set_enabled,
+            sync_service::sync_set_name,
+            sync_service::sync_offer_pairing,
+            sync_service::sync_cancel_pairing,
+            sync_service::sync_pair,
+            sync_service::sync_now,
+            sync_service::sync_forget,
             commands::get_page_content,
             commands::save_page_content,
             commands::get_synced_block,

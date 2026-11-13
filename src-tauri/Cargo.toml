@@ -45,6 +45,12 @@ ureq = "3"
 url = "2"
 # An attachment sent as text where the webview cannot send bytes (Android); already in the tree for the tests.
 base64 = "0.22"
+# Syncing between devices (src/sync_net.rs): QUIC connections dialed by public key. No relay and none of its
+# internet services (`Builder::empty`), no UPnP (`portmapper`) and no metrics: the default features are left out. The
+# crypto provider is chosen by hand (`ring`, as the rest of the tree), `empty()` brings none.
+iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["time", "sync"] }
 
 # The credential store for the AI service's API key (src/secret.rs). Only where a backend exists
 # and has been tried; elsewhere the key stays in a private file.

@@ -30,7 +30,10 @@ pub(crate) const SCHEMA: &str = "
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         public_key TEXT NOT NULL UNIQUE,
-        received_cursor TEXT NOT NULL DEFAULT ''
+        received_cursor TEXT NOT NULL DEFAULT '',
+        -- the last known addresses (`ip:port`, comma separated): where the pairing code said it was
+        addrs TEXT NOT NULL DEFAULT '',
+        last_sync TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE sync_meta (
         tbl TEXT NOT NULL,

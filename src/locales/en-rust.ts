@@ -326,4 +326,43 @@ export const enRust: Record<string, string> = {
     "Both devices need the same version of the app: update the one with the older version",
   "Se ha conectado el propio aparato": "This very device connected to itself",
   "Ese aparato no está emparejado": "That device is not paired",
+  "El otro aparato ha pedido un archivo con un nombre no válido":
+    "The other device asked for a file with an invalid name",
+  "El otro aparato ha pedido más allá del final de un archivo":
+    "The other device asked past the end of a file",
+  "El otro aparato ha mandado un trozo de archivo que no encaja":
+    "The other device sent a piece of a file that does not fit",
+  "El otro aparato ha mandado un archivo que no se le había pedido":
+    "The other device sent a file that was not asked for",
+  "El código apunta a una dirección que no es de una red local":
+    "The code points to an address that is not on a local network",
+  "El nombre del otro aparato no es válido": "The other device's name is not valid",
+  "No se pudo emparejar: {e}": "Couldn't pair: {e}",
+  "No se pudo enviar al otro aparato": "Couldn't send to the other device",
+  "El otro aparato cortó la conexión": "The other device closed the connection",
+  "El otro aparato ha mandado un mensaje demasiado grande":
+    "The other device sent a message that is too big",
+  "El otro aparato ha mandado un mensaje ilegible":
+    "The other device sent a message that can't be read",
+  "No se pudo abrir la red: {e}": "Couldn't open the network: {e}",
+  "No se pudo abrir el emparejamiento": "Couldn't open pairing",
+  "No se encontró la dirección de este aparato en la red local: conéctate a una red":
+    "This device's address on the local network wasn't found: connect to a network",
+  "El otro aparato no responde": "The other device isn't answering",
+  "No se pudo emparejar": "Couldn't pair",
+  "El código de emparejamiento no es válido o ha caducado":
+    "The pairing code is not valid or has expired",
+  "No se sabe dónde está el otro aparato: vuelve a emparejarlos":
+    "It isn't known where the other device is: pair them again",
+  "No se pudo conectar con el otro aparato: {e}": "Couldn't connect to the other device: {e}",
+  "No se encuentra el otro aparato: comprueba que está abierto y en la misma red":
+    "The other device can't be found: check that it's open and on the same network",
+  "El otro aparato no es el que se emparejó": "The other device is not the one that was paired",
+  "El código de emparejamiento no es válido": "The pairing code is not valid",
+  "Se perdió la conexión con el otro aparato: {e}": "Lost the connection to the other device: {e}",
+  "No se pudo sincronizar": "Couldn't sync",
+  "La clave de este aparato está dañada; no se cambia para no perder los emparejamientos":
+    "This device's key is damaged; it is not replaced so that the pairings aren't lost",
+  "No se pudo leer la clave de este aparato: {e}": "Couldn't read this device's key: {e}",
+  "La sincronización está apagada": "Syncing is turned off",
 };

@@ -27,6 +27,8 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "MIT-0",
+    # `spez`, a proc-macro of iroh (error handling); build-time only. Permissive, like the rest.
+    "BSD-2-Clause",
 ]
 confidence-threshold = 0.93
 
@@ -46,6 +48,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained. Linux only (zbus, through Tauri's dialog and opener plugins). Review when Tauri updates its Linux plugins." },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained. Linux only (zbus, through Tauri's dialog and opener plugins). Review when Tauri updates its Linux plugins." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained. Linux only (zbus, through Tauri's dialog and opener plugins). Review when Tauri updates its Linux plugins." },
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained (no vulnerability). A build-time proc-macro, pulled by netlink-packet-core in iroh's network watcher (Linux and Android only). Review when iroh moves to a maintained fork." },
 ]
 
 [bans]

@@ -30,7 +30,7 @@ const MAX_URL_LEN: usize = 2048;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-const TMP_PREFIX: &str = ".tmp-";
+pub(crate) const TMP_PREFIX: &str = ".tmp-";
 
 /// Opening these with the OS default handler could run code (executables,
 /// scripts, shortcuts) or render attacker-controlled HTML/SVG with script in a
@@ -369,7 +369,7 @@ pub fn validate_refs(node: &Value) -> Result<(), String> {
 
 /// Whether an address belongs to the internet, and not to this machine, the local network or a
 /// reserved range. IPv6 forms that embed an IPv4 address (mapped, NAT64, 6to4) are judged by it.
-fn ip_is_public(ip: IpAddr) -> bool {
+pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => v4_public(ip),
         IpAddr::V6(ip) => v6_public(ip),
