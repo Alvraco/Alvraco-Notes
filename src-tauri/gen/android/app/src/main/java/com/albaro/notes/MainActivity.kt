@@ -1,6 +1,8 @@
 package com.albaro.notes
 
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -29,9 +31,28 @@ class SystemBars(private val activity: Activity) {
   }
 }
 
+/**
+ * From Android 17 (API 37) an app that targets it may talk to other devices of the local network only if the person
+ * allows it (the sync with the PC; without it the connection never opens, with no error to tell why). The page asks
+ * when sync is on (`src/lib/local-network.ts`) and can only ask for this one permission.
+ */
+class LocalNetwork(private val activity: Activity) {
+  private val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+
+  @JavascriptInterface
+  fun granted(): Boolean =
+    Build.VERSION.SDK_INT < 37 || activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+  @JavascriptInterface
+  fun ask() {
+    if (!granted()) activity.runOnUiThread { activity.requestPermissions(arrayOf(permission), 4370) }
+  }
+}
+
 class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     webView.addJavascriptInterface(SystemBars(this), "AlbaroNative")
+    webView.addJavascriptInterface(LocalNetwork(this), "AlbaroLocalNetwork")
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {

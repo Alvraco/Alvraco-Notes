@@ -44,6 +44,7 @@
 .sync-dialog button {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   padding: 5px 10px;
   border: 1px solid rgba(var(--ink), 0.15);
   border-radius: 6px;
@@ -174,4 +175,69 @@
 .sync-meta {
   color: var(--text-faint);
   font-size: 12px;
+}
+
+/* A QR code is read dark on light, whatever the theme. */
+.sync-qr {
+  align-self: center;
+  width: min(220px, 70%);
+  height: auto;
+}
+
+.sync-qr-light {
+  fill: #fff;
+}
+
+.sync-qr-dark {
+  fill: #000;
+}
+
+/* The camera is open behind the page (windowed scan): everything but the hint and the button is see-through. */
+html.scanning,
+html.scanning body {
+  background: transparent !important;
+}
+
+html.scanning body * {
+  visibility: hidden;
+}
+
+html.scanning .sync-scan,
+html.scanning .sync-scan * {
+  visibility: visible;
+}
+
+.sync-scan {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: calc(env(safe-area-inset-top, 0px) + 24px) 16px
+    calc(env(safe-area-inset-bottom, 0px) + 24px);
+  pointer-events: none;
+}
+
+.sync-scan p {
+  max-width: 28rem;
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--bg-popover);
+  color: var(--text);
+  text-align: center;
+}
+
+.sync-scan button {
+  min-width: 140px;
+  min-height: var(--touch-min, 44px);
+  padding: 8px 16px;
+  border: 1px solid rgba(var(--ink), 0.2);
+  border-radius: 8px;
+  background: var(--bg-popover);
+  color: var(--text);
+  font: inherit;
+  pointer-events: auto;
 }

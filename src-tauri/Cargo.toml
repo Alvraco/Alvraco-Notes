@@ -64,6 +64,9 @@ tauri-plugin-updater = { version = "2.14.0", default-features = false, features 
 # A phone's alarms are dated with it (src/notifications.rs); already in the tree through the notification plugin.
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 time = "0.3"
+# Reads the pairing QR of another device with the camera (the sync panel). Phones only: a PC has no use for it.
+# Its Android part asks for the camera permission; the page may only scan and cancel (capabilities/mobile.json).
+tauri-plugin-barcode-scanner = "2"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

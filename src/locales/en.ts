@@ -1355,8 +1355,17 @@ export const en: Record<string, string> = {
   "Activar la sincronización": "Turn on syncing",
   "Nombre de este aparato": "This device's name",
   "Emparejar con otro aparato": "Pair with another device",
-  "En uno de los dos pulsa «Mostrar un código» y escribe ese código en el otro. El código vale 2 minutos y un solo uso.":
-    'On one of them press "Show a code" and type that code on the other. The code is good for 2 minutes and one use.',
+  "En uno de los dos pulsa «Mostrar un código»; en el otro, escanea el QR (en el móvil) o escribe el código. El código vale 2 minutos y un solo uso.":
+    'On one of them press "Show a code"; on the other, scan the QR (on a phone) or type the code. The code is good for 2 minutes and one use.',
+  "Código QR de emparejamiento": "Pairing QR code",
+  "Android necesita tu permiso para que la app hable con otros aparatos de tu red local (por ejemplo, el ordenador). Sin él, la sincronización no los encuentra. Si el sistema ya no lo pregunta, actívalo en los ajustes de la app (Permisos).":
+    "Android needs your permission for the app to talk to other devices on your local network (for example, the computer). Without it, syncing cannot find them. If the system no longer asks, turn it on in the app's settings (Permissions).",
+  "Dar permiso": "Allow",
+  "Escanear el QR del otro aparato": "Scan the other device's QR",
+  "Apunta la cámara al QR que muestra el otro aparato.":
+    "Point the camera at the QR the other device is showing.",
+  "Sin permiso para usar la cámara. Puedes dárselo en los ajustes del móvil o escribir el código.":
+    "No permission to use the camera. You can give it in the phone's settings or type the code.",
   "Código de emparejamiento": "Pairing code",
   "Copiar el código": "Copy the code",
   "Mostrar un código": "Show a code",

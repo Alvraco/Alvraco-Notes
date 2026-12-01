@@ -23,6 +23,7 @@
     "@fontsource-variable/playfair-display": "^5.3.0",
     "@fontsource/unifrakturcook": "^5.3.0",
     "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-barcode-scanner": "^2.5.3",
     "@tauri-apps/plugin-opener": "^2",
     "@tiptap/core": "^3.31.3",
     "@tiptap/extension-code-block-lowlight": "^3.31.3",
@@ -43,6 +44,7 @@
     "lowlight": "^3.3.0",
     "lucide-react": "^1.48.0",
     "mammoth": "^1.13.0",
+    "qrcode-generator": "^2.0.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

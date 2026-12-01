@@ -50,6 +50,10 @@ pub fn run() {
         // The window can only show the app itself.
         .plugin(navigation_guard())
         .setup(|app| {
+            // The camera, to read the pairing QR of another device (phones only; the page may only scan and cancel).
+            #[cfg(mobile)]
+            app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
+
             let app_data_dir = app.path().app_data_dir()?;
             // A setup error never reaches the page (it only sees "state not managed"): say it in the log.
             let conn = db::init(&app_data_dir).inspect_err(|e| eprintln!("the database cannot be opened: {e}"))?;
@@ -372,7 +376,10 @@ mod tests {
         let desktop = read(include_str!("../capabilities/default.json"));
         let mobile = read(include_str!("../capabilities/mobile.json"));
         let list = |c: &serde_json::Value| -> Vec<String> { c["permissions"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect() };
-        let expected: Vec<String> = list(&desktop).into_iter().filter(|p| !p.starts_with("core:window:")).collect();
+        let mut expected: Vec<String> = list(&desktop).into_iter().filter(|p| !p.starts_with("core:window:")).collect();
+        // …plus the camera, only to read the pairing QR of another device: ask for the permission, scan, cancel.
+        // Not `barcode-scanner:default`: it also opens the app's settings page and makes the phone vibrate.
+        expected.extend(["barcode-scanner:allow-cancel", "barcode-scanner:allow-request-permissions", "barcode-scanner:allow-scan"].map(String::from));
         assert_eq!(list(&mobile), expected);
         assert_eq!(mobile["windows"], serde_json::json!(["main"]));
         assert!(mobile.get("remote").is_none(), "no remote origin may use IPC");

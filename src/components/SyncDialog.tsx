@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ScanLine, X } from "lucide-react";
 import { askConfirm, pendingQuestion } from "../lib/confirm";
 import {
   syncAllowFirewall,
@@ -17,7 +18,10 @@ import {
   type SyncSummary,
 } from "../lib/sync-client.ts";
 import { locale, t } from "../lib/i18n.ts";
+import { askLocalNetwork, localNetworkGranted } from "../lib/local-network.ts";
+import { cancelScan, scanQr } from "../lib/qr-scan.ts";
 import { isMobile } from "../lib/viewport.ts";
+import { QrCode } from "./QrCode.tsx";
 import "./sync-dialog.css";
 
 // SQLite's `datetime('now')` is UTC without a zone mark.
@@ -69,6 +73,11 @@ export function SyncDialog({
   const [busy, setBusy] = useState<string | null>(null);
   // Windows only: no firewall rule for this program, so other devices may not get in
   const [firewallNeeded, setFirewallNeeded] = useState(false);
+  // the camera is open: the page is see-through (`html.scanning`) and shows only the hint and «Cancelar»
+  const [scanning, setScanning] = useState(false);
+  const scanningRef = useRef(false);
+  // Android 17+: without the person's permission the phone cannot reach the PC at all
+  const [lanAllowed, setLanAllowed] = useState(true);
   const peersWhenOffered = useRef(0);
   const codeRef = useRef<HTMLTextAreaElement>(null);
 
@@ -76,6 +85,7 @@ export function SyncDialog({
     syncStatus()
       .then((s) => {
         setStatus(s);
+        setLanAllowed(localNetworkGranted());
         // a code that was used or has expired is no longer there
         if (!s.pairingOpen) {
           setCode((current) => {
@@ -88,6 +98,14 @@ export function SyncDialog({
       .catch((e) => setError(String(e)));
   }, []);
   useEffect(refresh, [refresh]);
+  // sync on and no permission yet: ask once when the panel shows it
+  const asked = useRef(false);
+  useEffect(() => {
+    if (status?.enabled && !lanAllowed && !asked.current) {
+      asked.current = true;
+      askLocalNetwork();
+    }
+  }, [status?.enabled, lanAllowed]);
   const checkFirewall = useCallback(() => {
     syncFirewallNeeded()
       .then(setFirewallNeeded)
@@ -100,10 +118,22 @@ export function SyncDialog({
     return () => window.clearInterval(timer);
   }, [refresh]);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !pendingQuestion() && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || pendingQuestion()) return;
+      // with the camera open, Back / Escape only close the camera
+      if (scanningRef.current) void cancelScan().catch(() => undefined);
+      else onClose();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose]);
+  // closing the dialog (or the app going away) with the camera open turns it off
+  useEffect(
+    () => () => {
+      if (scanningRef.current) void cancelScan().catch(() => undefined);
+    },
+    [],
+  );
 
   /** One action at a time: its refusal is shown, not lost, and the state is read again. */
   const run = async (label: string, action: () => Promise<void>) => {
@@ -153,6 +183,30 @@ export function SyncDialog({
       setTyped("");
       setNotice([t("Emparejado con «{name}».", { name: paired.name })]);
     });
+
+  const scan = async () => {
+    setError(null);
+    setNotice([]);
+    scanningRef.current = true;
+    setScanning(true);
+    document.documentElement.classList.add("scanning");
+    let read: string | null = null;
+    try {
+      read = await scanQr();
+    } catch (e) {
+      setError(String(e));
+    }
+    document.documentElement.classList.remove("scanning");
+    scanningRef.current = false;
+    setScanning(false);
+    if (read) {
+      const code = read;
+      await run("pair", async () => {
+        const paired = await syncPair(code);
+        setNotice([t("Emparejado con «{name}».", { name: paired.name })]);
+      });
+    }
+  };
 
   const sync = (peer: SyncPeer) =>
     run(`sync:${peer.id}`, async () => {
@@ -253,14 +307,30 @@ export function SyncDialog({
                   </div>
                 )}
 
+                {!lanAllowed && (
+                  <div className="sync-firewall" role="note">
+                    <p className="sync-note">
+                      {t(
+                        "Android necesita tu permiso para que la app hable con otros aparatos de tu red local (por ejemplo, el ordenador). Sin él, la sincronización no los encuentra. Si el sistema ya no lo pregunta, actívalo en los ajustes de la app (Permisos).",
+                      )}
+                    </p>
+                    <div className="sync-actions">
+                      <button type="button" onClick={askLocalNetwork}>
+                        {t("Dar permiso")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <h4>{t("Emparejar con otro aparato")}</h4>
                 <p className="sync-note">
                   {t(
-                    "En uno de los dos pulsa «Mostrar un código» y escribe ese código en el otro. El código vale 2 minutos y un solo uso.",
+                    "En uno de los dos pulsa «Mostrar un código»; en el otro, escanea el QR (en el móvil) o escribe el código. El código vale 2 minutos y un solo uso.",
                   )}
                 </p>
                 {code ? (
                   <div className="sync-code">
+                    <QrCode text={code} label={t("Código QR de emparejamiento")} />
                     <textarea
                       ref={codeRef}
                       readOnly
@@ -282,6 +352,14 @@ export function SyncDialog({
                   <div className="sync-actions">
                     <button type="button" disabled={busy !== null} onClick={() => void offer()}>
                       {t("Mostrar un código")}
+                    </button>
+                  </div>
+                )}
+                {isMobile && (
+                  <div className="sync-actions">
+                    <button type="button" disabled={busy !== null} onClick={() => void scan()}>
+                      <ScanLine size={14} />
+                      {t("Escanear el QR del otro aparato")}
                     </button>
                   </div>
                 )}
@@ -360,6 +438,20 @@ export function SyncDialog({
           </>
         )}
       </div>
+      {scanning &&
+        createPortal(
+          <div
+            className="sync-scan"
+            role="dialog"
+            aria-label={t("Escanear el QR del otro aparato")}
+          >
+            <p>{t("Apunta la cámara al QR que muestra el otro aparato.")}</p>
+            <button type="button" onClick={() => void cancelScan().catch(() => undefined)}>
+              {t("Cancelar")}
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
