@@ -344,7 +344,7 @@ export const enRust: Record<string, string> = {
     "The other device sent a message that is too big",
   "El otro aparato ha mandado un mensaje ilegible":
     "The other device sent a message that can't be read",
-  "No se pudo abrir la red: {e}": "Couldn't open the network: {e}",
+  "No se pudo abrir la red": "Couldn't open the network",
   "No se pudo abrir el emparejamiento": "Couldn't open pairing",
   "No se encontró la dirección de este aparato en la red local: conéctate a una red":
     "This device's address on the local network wasn't found: connect to a network",
@@ -354,12 +354,12 @@ export const enRust: Record<string, string> = {
     "The pairing code is not valid or has expired",
   "No se sabe dónde está el otro aparato: vuelve a emparejarlos":
     "It isn't known where the other device is: pair them again",
-  "No se pudo conectar con el otro aparato: {e}": "Couldn't connect to the other device: {e}",
+  "No se pudo conectar con el otro aparato": "Couldn't connect to the other device",
   "No se encuentra el otro aparato: comprueba que está abierto y en la misma red. Si es un ordenador, prueba a sincronizar desde él: su cortafuegos puede estar bloqueando la entrada":
     "The other device can't be found: check that it's open and on the same network. If it's a computer, try syncing from it: its firewall may be blocking the connection",
   "El otro aparato no es el que se emparejó": "The other device is not the one that was paired",
   "El código de emparejamiento no es válido": "The pairing code is not valid",
-  "Se perdió la conexión con el otro aparato: {e}": "Lost the connection to the other device: {e}",
+  "Se perdió la conexión con el otro aparato": "Lost the connection to the other device",
   "No se pudo sincronizar": "Couldn't sync",
   "La clave de este aparato está dañada; no se cambia para no perder los emparejamientos":
     "This device's key is damaged; it is not replaced so that the pairings aren't lost",

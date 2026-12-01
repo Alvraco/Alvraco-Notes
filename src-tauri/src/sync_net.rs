@@ -222,7 +222,9 @@ fn learn_addr<H: Host>(host: &H, peer: &str, conn: &Connection) {
 // ---------------------------------------------------------------- frames
 
 fn lost<T>(e: impl std::fmt::Display) -> Result<T, String> {
-    Err(format!("Se perdió la conexión con el otro aparato: {e}"))
+    // the network library words its errors in English: they go to the log, the person gets a text that can be translated
+    eprintln!("sync: connection lost: {e}");
+    Err("Se perdió la conexión con el otro aparato".to_string())
 }
 
 /// A message is its length (4 bytes, big endian) and its JSON.
@@ -323,9 +325,17 @@ impl<H: Host> Node<H> {
             .secret_key(key)
             .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()]);
         if let Some(addr) = bind {
-            builder = builder.clear_ip_transports().bind_addr(addr).map_err(|e| format!("No se pudo abrir la red: {e}"))?;
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(addr)
+                .inspect_err(|e| eprintln!("sync: could not open the network: {e}"))
+                .map_err(|_| "No se pudo abrir la red".to_string())?;
         }
-        let endpoint = builder.bind().await.map_err(|e| format!("No se pudo abrir la red: {e}"))?;
+        let endpoint = builder
+            .bind()
+            .await
+            .inspect_err(|e| eprintln!("sync: could not open the network: {e}"))
+            .map_err(|_| "No se pudo abrir la red".to_string())?;
         Ok(Node {
             host,
             endpoint,
@@ -602,7 +612,10 @@ async fn connect(endpoint: &Endpoint, target: EndpointAddr, alpn: &[u8]) -> Resu
 async fn connect_within(endpoint: &Endpoint, target: EndpointAddr, alpn: &[u8], wait: Duration) -> Result<Connection, String> {
     match timeout(wait, endpoint.connect(target, alpn)).await {
         Ok(Ok(conn)) => Ok(conn),
-        Ok(Err(e)) => Err(format!("No se pudo conectar con el otro aparato: {e}")),
+        Ok(Err(e)) => {
+            eprintln!("sync: could not connect: {e}");
+            Err("No se pudo conectar con el otro aparato".to_string())
+        }
         Err(_) => Err("No se encuentra el otro aparato: comprueba que está abierto y en la misma red. Si es un ordenador, prueba a sincronizar desde él: su cortafuegos puede estar bloqueando la entrada".to_string()),
     }
 }
@@ -676,6 +689,15 @@ mod tests {
     use crate::sync::{export_batch, install_capture, Cursor, LIMITS};
     use crate::{db, tasks};
     use serde_json::json;
+
+    /// The text of a cut connection is one the page can translate: the network library's own words (English) stay in
+    /// the log and never reach the person.
+    #[test]
+    fn a_lost_connection_tells_the_person_a_text_that_can_be_translated() {
+        let e = lost::<()>("connection lost").unwrap_err();
+        assert_eq!(e, "Se perdió la conexión con el otro aparato");
+        assert!(!e.contains("connection"));
+    }
 
     #[derive(Clone)]
     struct TestHost {
