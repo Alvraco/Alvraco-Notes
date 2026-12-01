@@ -36,7 +36,7 @@ const MAX_PASSES: usize = 20;
 const MAX_REASONS: usize = 20;
 
 /// Parents before the rows that point at them, so that most of a batch goes in at the first try.
-const ORDER: [&str; 14] = [
+pub(crate) const ORDER: [&str; 14] = [
     "pages",
     "databases",
     "properties",
@@ -489,6 +489,34 @@ fn settle(
                 Some(_) => Ok(None),
                 None => own,
             }
+        }
+        "properties" => {
+            // A property that changes its kind or its options leaves values that no longer fit it. The app clears them
+            // when the person makes the change; a change that arrives has to do the same, or the value that was set at
+            // the same time on the other device would wait for an option that is gone and be dropped there but kept
+            // here. A deletion is a change like any other (ours, so it goes on), and the same rule on both sides.
+            let (Some(id), Some(kind), Some(config)) = (t("id"), t("type"), t("config")) else {
+                return own;
+            };
+            let values: Vec<(String, Sql)> = conn
+                .prepare_cached("SELECT page_id, value FROM property_values WHERE property_id = ?1")?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (page, value) in values {
+                // the column has no type: what is in it is shown as the JSON the check reads (the page's own copy)
+                let stored = match value {
+                    Sql::Text(s) => Value::String(s),
+                    Sql::Integer(i) => Value::from(i),
+                    Sql::Real(f) => Value::from(f),
+                    _ => Value::Null,
+                };
+                if databases::check_stored_value(kind, config, &stored).is_err() {
+                    as_ours(conn, || {
+                        conn.execute("DELETE FROM property_values WHERE page_id = ?1 AND property_id = ?2", [&page, id]).map(|_| ())
+                    })?;
+                }
+            }
+            own
         }
         "blocks" => {
             let (Some(id), Some(page)) = (t("id"), t("page_id")) else { return own };
@@ -1119,13 +1147,9 @@ mod tests {
 
     /// Every column of every row, one at a time, set to odd values: nothing panics, whatever goes in is read
     /// back as it was sent, and the database stays whole.
-    #[test]
-    fn no_value_in_any_column_makes_anything_break() {
-        let (a, b) = (device(), device());
-        populate(&a);
-        let sent = export_all(&a);
-        apply(&b, sent.clone()).unwrap();
-        let nasty = [
+    /// Values that no column should take without a second look.
+    fn nasty_values() -> Vec<Value> {
+        vec![
             Value::Null,
             json!(true),
             json!(""),
@@ -1142,7 +1166,21 @@ mod tests {
             json!("[]"),
             json!("null"),
             json!("x".repeat(70_000)),
-        ];
+            // JSON that reads like a page and is not one
+            json!(r#"{"type":"doc","content":[{"type":"nope"}]}"#),
+            json!(r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"href":"javascript:alert(1)"}}]}]}]}"#),
+            json!(r#"{"type":"doc","content":[{"type":"image","attrs":{"src":"../../x"}}]}"#),
+            json!(r#"{"type":"paragraph"}"#),
+        ]
+    }
+
+    #[test]
+    fn no_value_in_any_column_makes_anything_break() {
+        let (a, b) = (device(), device());
+        populate(&a);
+        let sent = export_all(&a);
+        apply(&b, sent.clone()).unwrap();
+        let nasty = nasty_values();
         let mut tried = 0;
         for change in sent.iter().filter(|c| !c.deleted) {
             for column in change.row.as_ref().unwrap().keys() {
@@ -1162,6 +1200,212 @@ mod tests {
         assert!(tried > 2_000, "{tried}");
         assert_eq!(b.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
         assert_eq!(b.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).optional().unwrap(), None);
+    }
+
+    /// A tiny generator, so that a seed gives the same run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % n as u64).unwrap()
+        }
+    }
+
+    /// What a device keeps for itself: its id, who it is paired with and its own trash. Nothing that arrives may
+    /// touch it, whatever it says.
+    fn own_things(conn: &Connection) -> String {
+        let mut out = String::new();
+        for table in ["sync_device", "sync_peers", "trash"] {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1")).unwrap();
+            let columns = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..columns {
+                    out += &match row.get_ref(i).unwrap() {
+                        rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                        other => format!("{other:?}"),
+                    };
+                    out.push('|');
+                }
+                out += "\n";
+            }
+        }
+        out
+    }
+
+    /// Makes one thing wrong with a change, of the kinds a broken or hostile device could send.
+    fn spoil(rng: &mut Rng, c: &mut Change, pool: &[Change], nasty: &[Value]) {
+        match rng.next(9) {
+            // a column with a value it should not have
+            0..=2 => {
+                if let Some(row) = c.row.as_mut() {
+                    let columns: Vec<String> = row.keys().cloned().collect();
+                    if !columns.is_empty() {
+                        // half of the time the text of a page or the config of something: where the checks are the longest
+                        let column = if row.contains_key("content") && rng.next(2) == 0 {
+                            "content".to_string()
+                        } else {
+                            columns[rng.next(columns.len())].clone()
+                        };
+                        row.insert(column, nasty[rng.next(nasty.len())].clone());
+                    }
+                }
+            }
+            // a column missing, or one more
+            3 => {
+                if let Some(row) = c.row.as_mut() {
+                    if rng.next(2) == 0 {
+                        if let Some(first) = row.keys().next().cloned() {
+                            row.remove(&first);
+                        }
+                    } else {
+                        row.insert(format!("extra{}", rng.next(9)), json!(1));
+                    }
+                }
+            }
+            // a table that is not on the list, or that is not a table
+            4 => {
+                let names = [
+                    "sqlite_master",
+                    "pages; DROP TABLE pages",
+                    "sync_peers",
+                    "sync_device",
+                    "trash",
+                    "sync_meta",
+                    "page_embeddings",
+                    "",
+                    "PAGES",
+                ];
+                c.tbl = names[rng.next(names.len())].to_string();
+            }
+            // a key that is not the one of the row
+            5 => {
+                let keys = ["", "[]", "[\"\"]", "[1]", "[\"a\",\"b\",\"c\"]", "null", "{\"id\":1}", "[\"x\"]", "[\"../\"]", "not json"];
+                c.key = keys[rng.next(keys.len())].to_string();
+            }
+            // a stamp that is not one, or one from the far future
+            6 => match rng.next(4) {
+                0 => c.hlc = "garbage".to_string(),
+                1 => c.hlc = String::new(),
+                _ => {
+                    if let Ok(mut h) = c.hlc.parse::<Hlc>() {
+                        h.ms = h.ms.saturating_add(48 * 3_600_000);
+                        c.hlc = h.to_string();
+                    }
+                }
+            },
+            // a deletion that carries a row, or a live row that carries none
+            7 => c.deleted = !c.deleted,
+            // the row of another table
+            _ => c.row = pool[rng.next(pool.len())].row.clone(),
+        }
+    }
+
+    /// Random batches of wrong and right changes, many wrong things at once, in any order and repeated: nothing
+    /// panics, nothing the device keeps for itself changes, the database stays sound and **whatever got in is
+    /// something an honest device would have accepted** (it goes into a new device without a single rejection).
+    fn fuzz(seed: u64, rounds: usize) {
+        let a = device();
+        let ids = populate(&a);
+        let pool = export_all(&a);
+        // the device that is attacked, as it starts: everything of `a`, a paired device and a page in its trash
+        let start = || {
+            let b = device();
+            apply(&b, pool.clone()).unwrap();
+            b.execute("INSERT INTO sync_peers (id, name, public_key) VALUES ('p', 'otro', 'k')", []).unwrap();
+            crate::trash::move_to_trash(&b, &ids.child).unwrap();
+            b
+        };
+        let mut b = start();
+        let mut own = own_things(&b);
+        assert!(own.contains("otro") && own.lines().count() >= 3, "{own}");
+        let honest = |b: &Connection, round: usize| {
+            assert_eq!(b.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok", "round {round}");
+            assert_eq!(b.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).optional().unwrap(), None, "round {round}");
+            // the validators asked of what is stored, not of what arrives: a check that was left out shows up here
+            let texts: Vec<(String, String)> = b
+                .prepare("SELECT b.content, p.kind FROM blocks b JOIN pages p ON p.id = b.page_id WHERE b.type = 'doc' AND b.parent_id IS NULL")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for (content, kind) in texts {
+                let doc: Value = serde_json::from_str(&content).unwrap_or_else(|_| panic!("round {round}: a text that is not JSON"));
+                db::check_page_doc(&doc, Some(&kind)).unwrap_or_else(|e| panic!("round {round}: a text that is not valid: {e}"));
+            }
+            let properties: Vec<(String, String, String, Option<String>)> = b
+                .prepare("SELECT name, type, config, icon FROM properties")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for (name, kind, config, icon) in properties {
+                databases::check_stored_property(&name, &kind, &config, icon.as_deref()).unwrap_or_else(|e| panic!("round {round}: a property that is not valid: {e}"));
+            }
+            let fresh = device();
+            let report = apply(&fresh, export_all(b)).unwrap();
+            assert_eq!(report.rejected, 0, "round {round}: {:?}", report.reasons);
+            assert!(report.pending.is_empty(), "round {round}: {:?}", report.waiting_for);
+        };
+        let nasty = nasty_values();
+        let mut rng = Rng(seed);
+        let (mut applied, mut refused) = (0, 0);
+        for round in 0..rounds {
+            let mut batch = vec![];
+            for _ in 0..=rng.next(12) {
+                let mut c = pool[rng.next(pool.len())].clone();
+                if rng.next(5) != 0 {
+                    // a later stamp, so that about half of them win over what is there
+                    let mut h: Hlc = c.hlc.parse().unwrap();
+                    h.ms += u64::try_from(rng.next(36_000_000)).unwrap();
+                    c.hlc = h.to_string();
+                }
+                for _ in 0..rng.next(4) {
+                    spoil(&mut rng, &mut c, &pool, &nasty);
+                }
+                if rng.next(6) == 0 {
+                    batch.push(c.clone());
+                }
+                batch.push(c);
+            }
+            for i in (1..batch.len()).rev() {
+                batch.swap(i, rng.next(i + 1));
+            }
+            let report = apply(&b, batch).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            applied += report.applied;
+            refused += report.rejected;
+            assert_eq!(own_things(&b), own, "round {round}");
+            // every so often a new start: after a while the stamps of the device are above anything the pool can say
+            if round % 100 == 99 {
+                honest(&b, round);
+                b = start();
+                own = own_things(&b);
+            }
+        }
+        honest(&b, rounds);
+        // the run did both things: let things in and turn things away
+        let rounds = u32::try_from(rounds).unwrap();
+        assert!(applied > rounds / 4 && refused > rounds, "{applied} in, {refused} out");
+    }
+
+    #[test]
+    fn random_batches_of_wrong_changes_break_nothing() {
+        for seed in [0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03, 0x0123_4567_89AB_CDEF] {
+            fuzz(seed, 300);
+        }
+    }
+
+    /// The long run (`cargo test -- --ignored`).
+    #[test]
+    #[ignore = "slow: 3 seeds of 5000 rounds"]
+    fn random_batches_of_wrong_changes_break_nothing_for_long() {
+        for seed in [0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03, 0x0123_4567_89AB_CDEF] {
+            fuzz(seed, 5000);
+        }
     }
 
     /// What `a` and `b` each did in the same stretch of time, exchanged, is the same on both (the session's own
@@ -1212,6 +1456,35 @@ mod tests {
             assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
             assert_eq!(conn.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).optional().unwrap(), None);
         }
+    }
+
+    /// Found by the random batches: a device removes an option of a tags property while the other, not knowing it,
+    /// chooses it for a row. The one that got the new options waited for an option that was gone and dropped the
+    /// value; the other kept a value its property no longer has. Now the arriving property clears what no longer
+    /// fits, on both, and they end up the same.
+    #[test]
+    fn an_option_removed_on_one_device_and_chosen_on_the_other_ends_the_same() {
+        let (a, b, ids) = synced_pair();
+        let tags: String = a.query_row("SELECT id FROM properties WHERE type = 'tags'", [], |r| r.get(0)).unwrap();
+        let value = |c: &Connection| -> Option<String> {
+            c.query_row("SELECT value FROM property_values WHERE page_id = ?1 AND property_id = ?2", [&ids.row, &tags], |r| r.get(0))
+                .optional()
+                .unwrap()
+        };
+        pause();
+        databases::set_select_options(&a, &tags, &json!(["y"])).unwrap();
+        pause();
+        databases::set_value(&b, &ids.row, &tags, &json!(["x"])).unwrap();
+        assert!(value(&b).is_some());
+        pause();
+        exchange(&a, &b);
+        assert_eq!((value(&a), value(&b)), (None, None));
+        // and what does fit stays
+        pause();
+        databases::set_value(&b, &ids.row, &tags, &json!(["y"])).unwrap();
+        exchange(&a, &b);
+        assert_eq!(value(&a), value(&b));
+        assert!(value(&a).is_some());
     }
 
     /// What follows in a test happens after what came before, on any device (the stamps carry the millisecond).

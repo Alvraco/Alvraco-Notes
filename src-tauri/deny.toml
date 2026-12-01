@@ -49,6 +49,7 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained. Linux only (zbus, through Tauri's dialog and opener plugins). Review when Tauri updates its Linux plugins." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained. Linux only (zbus, through Tauri's dialog and opener plugins). Review when Tauri updates its Linux plugins." },
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained (no vulnerability). A build-time proc-macro, pulled by netlink-packet-core in iroh's network watcher (Linux and Android only). Review when iroh moves to a maintained fork." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no vulnerability). The app uses it in one place only, to read the local time for the calendar notifications; it would stay in the tree anyway through wmi, netwatch and iroh (Windows). Review when iroh drops it or when jiff or time are worth the change." },
 ]
 
 [bans]

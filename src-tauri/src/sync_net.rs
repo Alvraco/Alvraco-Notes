@@ -18,11 +18,12 @@
 
 use crate::sync_session::{Msg, Session, Summary};
 use iroh::endpoint::{Builder, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use rusqlite::{Connection as Db, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,6 +41,11 @@ const PAIR_FRAME_MAX: usize = 4 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 const SESSION_MAX: Duration = Duration::from_secs(30 * 60);
 const CONNECT: Duration = Duration::from_secs(15);
+/// The first try at the addresses a device gave: a device that is there answers in milliseconds, so a short wait
+/// before looking for it elsewhere on the network (its address may have changed).
+const FIRST_TRY: Duration = Duration::from_secs(5);
+/// How many other addresses of the local network are tried at most when the known ones do not answer.
+const MAX_SCAN: usize = 1024;
 /// The other device's greeting comes as soon as the stream opens: without it after this long, the connection is
 /// not working.
 const GREETING: Duration = Duration::from_secs(5);
@@ -163,6 +169,54 @@ fn peer_target(conn: &Db, id: &str) -> Result<Option<(EndpointId, Vec<SocketAddr
         .optional()
         .map_err(|e| format!("No se pudo sincronizar: {e}"))?;
     Ok(row.and_then(|(key, addrs)| Some((key.parse().ok()?, addrs.split(',').filter_map(|a| a.parse().ok()).filter(local_addr).collect()))))
+}
+
+/// Where else a device may be when the addresses it gave do not answer (the router gave it another one): the
+/// other hosts of this device's own /24 networks, at the ports it was known by. Only addresses of a local network
+/// (`local_addr`), never more than `MAX_SCAN`; who answers is decided by its key, so a wrong guess costs a packet.
+fn scan_candidates(own: &[SocketAddr], known: &[SocketAddr]) -> Vec<SocketAddr> {
+    let ports: Vec<u16> = known.iter().map(SocketAddr::port).collect::<HashSet<_>>().into_iter().take(4).collect();
+    let mut seen: HashSet<SocketAddr> = known.iter().copied().collect();
+    let mut out = Vec::new();
+    for mine in own.iter().filter(|a| local_addr(a)) {
+        let IpAddr::V4(ip) = mine.ip() else { continue };
+        let [a, b, c, _] = ip.octets();
+        for host in 1..=254u8 {
+            let candidate = Ipv4Addr::new(a, b, c, host);
+            if candidate == ip {
+                continue;
+            }
+            for port in &ports {
+                let addr = SocketAddr::new(candidate.into(), *port);
+                if out.len() < MAX_SCAN && seen.insert(addr) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Notes where a paired device was just reached from (or reached us from): its address changes when the router hands
+/// out another one, and this is how the next sync finds it without pairing again. The new one goes first; the old ones
+/// stay (a device with two networks is reached by either), up to 8.
+fn learn_addr<H: Host>(host: &H, peer: &str, conn: &Connection) {
+    let paths = conn.paths();
+    let reached = paths.iter().find(|p| p.is_selected()).and_then(|p| match p.remote_addr() {
+        TransportAddr::Ip(addr) => Some(*addr),
+        _ => None,
+    });
+    let Some(addr) = reached.filter(local_addr) else { return };
+    // a failure to write this down must not spoil a sync that worked
+    let _ = host.with_db(|c| {
+        let old: String = c.query_row("SELECT addrs FROM sync_peers WHERE id = ?1", [peer], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let mut all = vec![addr.to_string()];
+        all.extend(old.split(',').filter(|a| !a.is_empty() && *a != addr.to_string()).map(str::to_string));
+        all.truncate(8);
+        c.execute("UPDATE sync_peers SET addrs = ?1 WHERE id = ?2", (all.join(","), peer))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
 }
 
 // ---------------------------------------------------------------- frames
@@ -331,6 +385,8 @@ impl<H: Host> Node<H> {
                     conn.close(1u32.into(), b"not paired");
                     return Ok(());
                 };
+                // before the session: once it is over the connection is closing and has no path left to ask about
+                learn_addr(host, &peer, &conn);
                 let summary = run_sync(host, &conn, false, &peer, &mut false).await?;
                 touch_peer(host, &peer)?;
                 host.synced(&summary);
@@ -490,13 +546,24 @@ impl<H: Host> Node<H> {
         if addrs.is_empty() {
             return Err("No se sabe dónde está el otro aparato: vuelve a emparejarlos".to_string());
         }
-        let mut target = EndpointAddr::new(key);
-        for addr in &addrs {
-            target = target.with_ip_addr(*addr);
+        let target_of = |addrs: &[SocketAddr]| addrs.iter().fold(EndpointAddr::new(key), |t, a| t.with_ip_addr(*a));
+        let mut target = target_of(&addrs);
+        let mut first = connect_within(&self.endpoint, target.clone(), SYNC_ALPN, FIRST_TRY).await;
+        if first.is_err() {
+            // not where it said it was? the router may have given it another address: look around this network too
+            let own: Vec<SocketAddr> = self.endpoint.addr().ip_addrs().copied().collect();
+            let more = scan_candidates(&own, &addrs);
+            if !more.is_empty() {
+                let all: Vec<SocketAddr> = addrs.iter().chain(&more).copied().collect();
+                target = target_of(&all);
+                // the error of the first try is the one to show: it says what to check
+                first = connect(&self.endpoint, target.clone(), SYNC_ALPN).await.map_err(|_| first.err().unwrap_or_default());
+            }
         }
+        let mut conn = first?;
         let mut retried = false;
         loop {
-            let conn = connect(&self.endpoint, target.clone(), SYNC_ALPN).await?;
+            learn_addr(&self.host, peer, &conn);
             let mut greeted = false;
             match run_sync(&self.host, &conn, true, peer, &mut greeted).await {
                 Ok(summary) => {
@@ -509,6 +576,7 @@ impl<H: Host> Node<H> {
                 Err(_) if !greeted && !retried => {
                     retried = true;
                     conn.close(4u32.into(), b"no greeting");
+                    conn = connect(&self.endpoint, target.clone(), SYNC_ALPN).await?;
                 }
                 Err(e) => return Err(e),
             }
@@ -526,7 +594,11 @@ fn touch_peer<H: Host>(host: &H, peer: &str) -> Result<(), String> {
 }
 
 async fn connect(endpoint: &Endpoint, target: EndpointAddr, alpn: &[u8]) -> Result<Connection, String> {
-    match timeout(CONNECT, endpoint.connect(target, alpn)).await {
+    connect_within(endpoint, target, alpn, CONNECT).await
+}
+
+async fn connect_within(endpoint: &Endpoint, target: EndpointAddr, alpn: &[u8], wait: Duration) -> Result<Connection, String> {
+    match timeout(wait, endpoint.connect(target, alpn)).await {
         Ok(Ok(conn)) => Ok(conn),
         Ok(Err(e)) => Err(format!("No se pudo conectar con el otro aparato: {e}")),
         Err(_) => Err("No se encuentra el otro aparato: comprueba que está abierto y en la misma red. Si es un ordenador, prueba a sincronizar desde él: su cortafuegos puede estar bloqueando la entrada".to_string()),
@@ -625,9 +697,12 @@ mod tests {
     }
 
     async fn node(host: &TestHost, name: &str) -> Node<TestHost> {
-        let node = Node::start(host.clone(), SecretKey::generate(), name.to_string(), Some("127.0.0.1:0".parse().unwrap()))
-            .await
-            .unwrap();
+        node_with(host, name, SecretKey::generate(), "127.0.0.1").await
+    }
+
+    /// `ip`: which loopback address it binds (two devices never share an address; 127.0.0.0/8 is all this machine's).
+    async fn node_with(host: &TestHost, name: &str, key: SecretKey, ip: &str) -> Node<TestHost> {
+        let node = Node::start(host.clone(), key, name.to_string(), Some(format!("{ip}:0").parse().unwrap())).await.unwrap();
         node.run();
         node
     }
@@ -698,6 +773,73 @@ mod tests {
         ] {
             assert!(Code::parse(&bad).is_err(), "{}", bad.chars().take(90).collect::<String>());
         }
+    }
+
+    fn stored_addrs(host: &TestHost) -> Vec<String> {
+        let conn = host.db.lock().unwrap();
+        let addrs: String = conn.query_row("SELECT addrs FROM sync_peers", [], |r| r.get(0)).unwrap();
+        addrs.split(',').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_device_is_looked_for_in_its_own_network_and_at_its_known_port_only() {
+        let own: Vec<SocketAddr> = vec![
+            "192.168.1.107:5000".parse().unwrap(),
+            "10.0.0.9:5000".parse().unwrap(),
+            "8.8.8.8:5000".parse().unwrap(),
+            "[fe80::1]:5000".parse().unwrap(),
+        ];
+        let known: Vec<SocketAddr> = vec!["192.168.1.250:54904".parse().unwrap()];
+        let found = scan_candidates(&own, &known);
+        // 254 hosts of each private /24, without this device itself and without the address already tried
+        assert_eq!(found.len(), 252 + 253, "{}", found.len()); // 192.168.1.x: 254 minus itself and the known one; 10.0.0.x: 254 minus itself
+        assert!(found.contains(&"192.168.1.104:54904".parse().unwrap()));
+        assert!(found.contains(&"10.0.0.1:54904".parse().unwrap()));
+        assert!(!found.contains(&"192.168.1.107:54904".parse().unwrap()), "not itself");
+        assert!(!found.contains(&"192.168.1.250:54904".parse().unwrap()), "not what was already tried");
+        assert!(found.iter().all(|a| a.port() == 54904 && local_addr(a)), "only the known port, only local networks");
+        assert!(
+            found
+                .iter()
+                .all(|a| a.ip().to_string().starts_with("192.168.1.") || a.ip().to_string().starts_with("10.0.0.")),
+            "never a public one"
+        );
+        // many ports and many networks stay within the cap
+        let many: Vec<SocketAddr> = (0..20).map(|i| format!("10.{i}.0.9:5000").parse().unwrap()).collect();
+        let ports: Vec<SocketAddr> = (1..30).map(|p| format!("10.0.0.5:{p}00").parse().unwrap()).collect();
+        assert!(scan_candidates(&many, &ports).len() <= MAX_SCAN);
+        assert!(scan_candidates(&[], &known).is_empty());
+    }
+
+    /// The router gives a device another address: the one stored for it is wrong, and the sync still finds it (and
+    /// both sides write down where the other really is).
+    #[test]
+    fn a_device_that_changed_address_is_found_again() {
+        let (ha, hb) = (host(), host());
+        run(async {
+            let key = SecretKey::generate();
+            let (a, b) = (node(&ha, "Portátil").await, node_with(&hb, "Móvil", key.clone(), "127.0.0.2").await);
+            let code = a.offer_pairing().await.unwrap();
+            b.pair(&code).await.unwrap();
+            // the phone is restarted: a new endpoint remembers nothing of where the other one was
+            b.stop().await;
+            drop(b);
+            let b = node_with(&hb, "Móvil", key, "127.0.0.2").await;
+            let real = stored_addrs(&hb)[0].clone();
+            let port = real.rsplit(':').next().unwrap().to_string();
+            // b believes a is somewhere it is not (same port, another host of the network)
+            let wrong = format!("127.0.0.9:{port}");
+            hb.db.lock().unwrap().execute("UPDATE sync_peers SET addrs = ?1", [&wrong]).unwrap();
+            ha.db.lock().unwrap().execute("UPDATE sync_peers SET addrs = '127.0.0.8:9'", []).unwrap();
+
+            b.sync_with(&device(&ha)).await.unwrap();
+            assert_eq!(stored_addrs(&hb)[0], real, "the dialer wrote down where it really found the other");
+            assert!(stored_addrs(&hb).contains(&wrong), "and kept the old one");
+            // the one that answered knows where the caller is now (it had a wrong address for it too)
+            assert!(stored_addrs(&ha)[0].starts_with("127.0.0.2:"), "{:?}", stored_addrs(&ha));
+            // and it can start the next sync itself
+            a.sync_with(&device(&hb)).await.unwrap();
+        });
     }
 
     /// Two devices pair with a code, and then bring each other up to date over the real connection: text, a task

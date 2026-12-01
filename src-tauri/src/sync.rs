@@ -73,13 +73,18 @@ fn primary_key(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> 
     Ok(columns)
 }
 
-/// First use (migration 24): gives this device its id and lists the rows that already exist, all stamped with
-/// the same instant (rows with a stamp of their own only appear when they change).
+/// First use (migration 24): gives this device its id and lists the rows that already exist, a table at a time
+/// (rows with a stamp of their own only appear when they change).
 pub(crate) fn start(conn: &Connection) -> rusqlite::Result<()> {
     let id = Uuid::new_v4().to_string();
-    let stamp = Clock::default().tick(now_ms(), &id).to_string();
+    let mut clock = Clock::default();
     conn.execute("INSERT INTO sync_device (one, id) VALUES (1, ?1)", [&id])?;
-    for table in synced_tables(conn)? {
+    // One stamp per table, parents first: a batch is cut by stamp, so the rows another device receives first are
+    // the ones the rest point at (by name, `blocks` would come before its pages and wait, batch after batch).
+    let mut tables = synced_tables(conn)?;
+    tables.sort_by_key(|t| crate::sync_apply::ORDER.iter().position(|o| o == t).unwrap_or(usize::MAX));
+    for table in tables {
+        let stamp = clock.tick(now_ms(), &id).to_string();
         let key = primary_key(conn, &table)?.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
         conn.execute(
             &format!("INSERT INTO sync_meta (tbl, key, hlc) SELECT ?1, json_array({key}), ?2 FROM {}", ident(&table)),
@@ -360,6 +365,32 @@ mod tests {
         let count = meta(&conn);
         db::run_migrations(&conn).unwrap();
         assert_eq!((device_id(&conn).unwrap(), meta(&conn)), (id, count));
+    }
+
+    /// The first sync of a migrated database sends parents before children (every row is stamped once, by table):
+    /// otherwise all the `blocks` come before their pages and wait, and re-trying them each batch takes minutes.
+    #[test]
+    fn migration_24_stamps_the_tables_parents_first() {
+        let conn = conn_at(23);
+        for _ in 0..3 {
+            let page = db::create_page(&conn, None).unwrap();
+            db::save_page_content(&conn, &page.id, &serde_json::json!({"type": "doc", "content": []})).unwrap();
+        }
+        db::run_migrations(&conn).unwrap();
+        let stamp = |table: &str| -> String { conn.query_row("SELECT MIN(hlc) FROM sync_meta WHERE tbl = ?1", [table], |r| r.get(0)).unwrap() };
+        assert!(stamp("pages") < stamp("blocks"));
+        let order = crate::sync_apply::ORDER;
+        let tables = synced_tables(&conn).unwrap();
+        assert!(
+            tables.iter().all(|t| order.contains(&t.as_str())) && tables.len() == order.len(),
+            "ORDER lists the synced tables"
+        );
+        let first = export_batch(&conn, None, Limits { rows: 3, ..LIMITS }, None).unwrap();
+        assert!(
+            first.changes.iter().all(|c| c.tbl == "pages"),
+            "{:?}",
+            first.changes.iter().map(|c| &c.tbl).collect::<Vec<_>>()
+        );
     }
 
     /// A table added by a later version must be decided on: synced (and captured) or left out on purpose.
@@ -695,5 +726,69 @@ mod tests {
         // a table that is not a synced one is never queried, whatever the bookkeeping says
         conn.execute("INSERT INTO sync_meta (tbl, key, hlc) VALUES ('sync_device', '[1]', 'zzzzz')", []).unwrap();
         assert!(export_all(&conn, LIMITS).iter().all(|b| b.changes.iter().all(|c| c.tbl != "sync_device")));
+    }
+
+    /// Run by hand (`cargo test --release perf_probe -- --ignored --nocapture`): what the sync bookkeeping costs on a big database.
+    #[test]
+    #[ignore = "timing probe"]
+    fn perf_probe_with_a_big_database() {
+        use std::time::Instant;
+        let conn = conn_at(23);
+        let text = "palabra ".repeat(250); // ~2 KB per page
+        let doc = serde_json::json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]});
+        let ids: Vec<String> = {
+            conn.execute_batch("BEGIN").unwrap();
+            let ids = (0..20_000).map(|_| db::create_page(&conn, None).unwrap().id).collect::<Vec<_>>();
+            for id in &ids {
+                db::save_page_content(&conn, id, &doc).unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            ids
+        };
+        let saves = |conn: &Connection| {
+            let t = Instant::now();
+            for i in 0..500 {
+                db::save_page_content(conn, &ids[(i * 37) % ids.len()], &doc).unwrap();
+            }
+            t.elapsed() / 500
+        };
+        let plain = saves(&conn);
+        let t = Instant::now();
+        db::run_migrations(&conn).unwrap();
+        println!("migrate v23 -> v24 with 20000 pages: {:?}", t.elapsed());
+        let meta: i64 = conn.query_row("SELECT COUNT(*) FROM sync_meta", [], |r| r.get(0)).unwrap();
+        let t = Instant::now();
+        let db = history::Db::new(conn).unwrap();
+        println!("install triggers: {:?}", t.elapsed());
+        let guard = db.lock().unwrap();
+        let captured = saves(&guard);
+        println!("save of one page: {plain:?} without, {captured:?} with the capture ({meta} rows in sync_meta)");
+        let t = Instant::now();
+        let mut all = Vec::new();
+        let mut after = None;
+        loop {
+            let b = export_batch(&guard, after.as_ref(), LIMITS, None).unwrap();
+            all.push(b.changes);
+            if !b.more {
+                break;
+            }
+            after = b.next;
+        }
+        println!("export of everything: {} batches in {:?}", all.len(), t.elapsed());
+        let fresh = conn_at(i64::MAX);
+        let _ = db::run_migrations(&fresh);
+        crate::sync::install_capture(&fresh).unwrap();
+        let t = Instant::now();
+        let (mut applied, mut other) = (0_u32, 0_usize);
+        let mut waiting = Vec::new();
+        for mut changes in all {
+            changes.append(&mut waiting); // what waits is offered again with the next batch, as the session does
+            let r = crate::sync_apply::apply(&fresh, changes, None).unwrap();
+            applied += r.applied;
+            other += r.rejected as usize;
+            waiting = r.pending;
+        }
+        other += waiting.len();
+        println!("apply of everything on a new device: {applied} applied, {other} rejected or waiting, in {:?}", t.elapsed());
     }
 }

@@ -991,4 +991,189 @@ mod tests {
             converges(seed, 1000);
         }
     }
+
+    /// Everything `a` says to `b` in a whole session, as the network would carry it (JSON).
+    fn transcript(a: &Connection, b: &Connection) -> Vec<Value> {
+        let (mut sa, mut sb) = (session(a).unwrap(), session(b).unwrap());
+        let mut to_a: VecDeque<String> = VecDeque::from([serde_json::to_string(&sb.hello()).unwrap()]);
+        let mut to_b: VecDeque<String> = VecDeque::from([serde_json::to_string(&sa.hello()).unwrap()]);
+        let mut said: Vec<Value> = vec![serde_json::from_str(to_b.front().unwrap()).unwrap()];
+        while !(sa.done() && sb.done()) {
+            let before = to_b.len();
+            let moved_a = step(&mut sa, a, &mut to_a, &mut to_b).unwrap();
+            said.extend(to_b.iter().skip(before).map(|text| serde_json::from_str::<Value>(text).unwrap()));
+            let moved_b = step(&mut sb, b, &mut to_b, &mut to_a).unwrap();
+            assert!(moved_a || moved_b);
+        }
+        said
+    }
+
+    /// Something wrong with a message, anywhere inside it.
+    fn spoil_json(rng: &mut Rng, v: &mut Value, nasty: &[Value]) {
+        let any = |rng: &mut Rng| nasty[rng.next(nasty.len())].clone();
+        match v {
+            Value::Object(map) if !map.is_empty() => {
+                let keys: Vec<String> = map.keys().cloned().collect();
+                let key = keys[rng.next(keys.len())].clone();
+                match rng.next(5) {
+                    0 => {
+                        map.remove(&key);
+                    }
+                    1 => {
+                        let value = any(rng);
+                        map.insert(key, value);
+                    }
+                    2 => {
+                        let value = any(rng);
+                        map.insert(format!("extra{}", rng.next(5)), value);
+                    }
+                    3 if map.contains_key("kind") => {
+                        let kinds = ["hello", "want", "batch", "need", "file", "bye", "gone"];
+                        map.insert("kind".to_string(), json!(kinds[rng.next(kinds.len())]));
+                    }
+                    _ => {
+                        if let Some(inner) = map.get_mut(&key) {
+                            spoil_json(rng, inner, nasty);
+                        }
+                    }
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                let i = rng.next(items.len());
+                match rng.next(3) {
+                    0 => {
+                        items.remove(i);
+                    }
+                    1 => items.push(any(rng)),
+                    _ => spoil_json(rng, &mut items[i], nasty),
+                }
+            }
+            other => *other = any(rng),
+        }
+    }
+
+    /// Random messages, broken in every place, out of order, repeated and with strangers among them, handed to a
+    /// session that has to answer or end with an error and **never** panic, never leave the database unsound, never
+    /// touch what the device keeps for itself, never write outside its attachments folder, and never let in anything
+    /// an honest device would not accept.
+    fn talk_nonsense(seed: u64, runs: usize) {
+        let mut rng = Rng(seed);
+        let (a, b0) = (device(), device());
+        pair(&a, &b0);
+        for n in 0..60 {
+            act(&a, &mut rng, n);
+        }
+        let good = transcript(&a, &b0);
+        assert!(good.len() >= 3, "{}", good.len());
+        let a_id = crate::sync::device_id(&a).unwrap();
+        // a file name that would land outside the folder, if one were let through
+        let marker = format!("albaro-pwned-{}", uuid::Uuid::new_v4());
+        let nasty = [
+            Value::Null,
+            json!(true),
+            json!(-1),
+            json!(u64::MAX),
+            json!(1e300),
+            json!([]),
+            json!({}),
+            json!(".."),
+            json!(""),
+            json!("a\0b"),
+            json!("é".repeat(40)),
+            json!("x".repeat(70_000)),
+            json!(format!("../{marker}")),
+            json!(format!("..\\{marker}")),
+            json!(format!("/{marker}")),
+            json!("AAAA"),
+            json!("!!!not base64!!!"),
+        ];
+        let strangers = [
+            json!({"kind": "need", "file": format!("../{marker}"), "offset": 0}),
+            json!({"kind": "need", "file": "x", "offset": u64::MAX}),
+            json!({"kind": "file", "file": format!("../{marker}"), "offset": 0, "total": 3, "data": "AAAA"}),
+            json!({"kind": "file", "file": "x", "offset": 0, "total": u64::MAX, "data": "AAAA"}),
+            json!({"kind": "gone", "file": format!("../{marker}")}),
+            json!({"kind": "bye"}),
+            json!({"kind": "hello", "protocol": 1, "schema": 1, "device": "x"}),
+            json!({"kind": "want", "after": {"hlc": "zz", "tbl": "pages", "key": "[\"a\"]"}}),
+            json!({"kind": "want", "after": null}),
+            json!({"kind": "batch", "changes": [], "next": null, "more": false, "oversized": 0}),
+        ];
+        let (mut parsed, mut turned_away, mut went_on) = (0, 0, 0);
+        for run in 0..runs {
+            let b = device();
+            b.execute("INSERT INTO sync_peers (id, name, public_key) VALUES (?1, 'otro', ?1)", [&a_id]).unwrap();
+            let own = crate::sync::device_id(&b).unwrap();
+            let dir = scratch();
+            let mut session = Session::new(&b, dir.clone()).unwrap();
+            let mut messages = good.clone();
+            for _ in 0..rng.next(4) {
+                let i = rng.next(messages.len());
+                spoil_json(&mut rng, &mut messages[i], &nasty);
+            }
+            match rng.next(6) {
+                0 => messages.reverse(),
+                1 => {
+                    messages.remove(rng.next(messages.len()));
+                }
+                2 => {
+                    let copy = messages[rng.next(messages.len())].clone();
+                    messages.insert(rng.next(messages.len() + 1), copy);
+                }
+                3 => messages.insert(rng.next(messages.len() + 1), strangers[rng.next(strangers.len())].clone()),
+                _ => {}
+            }
+            for value in messages {
+                let Ok(msg) = serde_json::from_value::<Msg>(value) else {
+                    turned_away += 1;
+                    continue;
+                };
+                parsed += 1;
+                match session.receive(&b, msg) {
+                    Ok(_) => went_on += 1,
+                    Err(_) => break, // an error ends the session
+                }
+            }
+            check_whole(&b);
+            assert_eq!(crate::sync::device_id(&b).unwrap(), own, "run {run}");
+            let peers: Vec<String> = b
+                .prepare("SELECT id FROM sync_peers")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(peers, std::slice::from_ref(&a_id), "run {run}");
+            assert!(!std::env::temp_dir().join(&marker).exists(), "run {run}: something was written outside the folder");
+            if run % 10 == 0 {
+                // whatever got in is something an honest device accepts
+                let fresh = device();
+                let report = crate::sync_apply::apply(&fresh, export_all(&b), None).unwrap();
+                assert_eq!(report.rejected, 0, "run {run}: {:?}", report.reasons);
+                assert!(report.pending.is_empty(), "run {run}: {:?}", report.waiting_for);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // the runs did both: messages that were understood and answered, and others that were not
+        assert!(
+            parsed > runs && went_on > runs / 2 && turned_away > runs / 4,
+            "{parsed} read, {went_on} answered, {turned_away} not read"
+        );
+    }
+
+    #[test]
+    fn nonsense_messages_break_nothing() {
+        for seed in [0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03, 0x2545_F491_4F6C_DD1D] {
+            talk_nonsense(seed, 150);
+        }
+    }
+
+    /// The long run (`cargo test -- --ignored`).
+    #[test]
+    #[ignore = "slow: 3 seeds of 2000 runs"]
+    fn nonsense_messages_break_nothing_for_long() {
+        for seed in [0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03, 0x2545_F491_4F6C_DD1D] {
+            talk_nonsense(seed, 2000);
+        }
+    }
 }
