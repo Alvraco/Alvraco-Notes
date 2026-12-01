@@ -38,6 +38,8 @@ pub struct Pending {
 #[derive(Clone, Serialize)]
 pub struct UpdateInfo {
     version: String,
+    /// Always false here: the plugin installs and restarts by itself (the phone app finishes by hand).
+    manual: bool,
 }
 
 /// Looks now and then, in a thread of its own; errors (no connection, no release yet) are only
@@ -73,7 +75,10 @@ pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
             update.download_url.host_str().unwrap_or("?")
         ));
     }
-    let info = UpdateInfo { version: update.version.clone() };
+    let info = UpdateInfo {
+        version: update.version.clone(),
+        manual: false,
+    };
     if let Ok(mut pending) = app.state::<Pending>().update.lock() {
         *pending = Some(update);
     }
@@ -101,7 +106,10 @@ fn allowed(url: &Url) -> bool {
 pub fn pending(app: &AppHandle) -> Option<UpdateInfo> {
     let pending = app.state::<Pending>();
     let update = pending.update.lock().ok()?;
-    update.as_ref().map(|u| UpdateInfo { version: u.version.clone() })
+    update.as_ref().map(|u| UpdateInfo {
+        version: u.version.clone(),
+        manual: false,
+    })
 }
 
 /// Downloads, verifies and installs the update, then restarts. The page has already written
@@ -152,7 +160,7 @@ mod tests {
     #[test]
     fn the_installer_may_come_only_from_github_over_https() {
         for ok in [
-            "https://github.com/AlbaRoDev/AlbaRo-Notes/releases/download/v0.7.0/setup.exe",
+            "https://github.com/Alvraco/Alvraco-Notes/releases/download/v0.7.0/setup.exe",
             "https://release-assets.githubusercontent.com/github-production-release-asset/1/x?sp=r",
             "https://objects.githubusercontent.com/x",
             "https://GitHub.com:443/x",
@@ -238,7 +246,7 @@ mod tests {
         let updater = &config()["plugins"]["updater"];
         let endpoints = updater["endpoints"].as_array().unwrap();
         assert_eq!(endpoints.len(), 1);
-        assert_eq!(endpoints[0], "https://github.com/AlbaRoDev/AlbaRo-Notes/releases/latest/download/latest.json");
+        assert_eq!(endpoints[0], "https://github.com/Alvraco/Alvraco-Notes/releases/latest/download/latest.json");
         for weakening in [
             "dangerousInsecureTransportProtocol",
             "dangerousAcceptInvalidCerts",

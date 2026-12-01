@@ -67,7 +67,7 @@ impl Default for Config {
         Config {
             enabled: false,
             // nothing personal: the name of the computer can carry the name of its owner
-            name: format!("AlbaRo Notes ({})", std::env::consts::OS),
+            name: format!("Alvraco Notes ({})", std::env::consts::OS),
             port: 0,
         }
     }
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn only_a_plain_path_goes_into_the_firewall_command() {
-        assert!(firewall::safe(r"C:\Users\Ana María\AppData\Local\AlbaRo Notes\albaro-notes.exe"));
+        assert!(firewall::safe(r"C:\Users\Ana María\AppData\Local\Alvraco Notes\albaro-notes.exe"));
         for bad in [
             "C:/a\"b.exe",
             "C:/a'b.exe",
@@ -460,7 +460,7 @@ mod tests {
         // a file with only some fields keeps the defaults for the rest
         std::fs::write(&path, r#"{"enabled": true}"#).unwrap();
         let loaded = load_config(&path);
-        assert!(loaded.enabled && loaded.name.starts_with("AlbaRo Notes"));
+        assert!(loaded.enabled && loaded.name.starts_with("Alvraco Notes"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

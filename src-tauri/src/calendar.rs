@@ -14,7 +14,7 @@
 //! day of the month (a month without it is skipped, as in iCalendar); it can also be the n-th (or the last) weekday of
 //! the month («the third Tuesday»), or the last day of the month.
 
-use crate::databases::{self, COLORS};
+use crate::databases;
 use crate::db::{self, is_valid_iso_date};
 use crate::tasks;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -387,7 +387,7 @@ fn clean(conn: &Connection, input: &EntryInput, from_peer: bool) -> Result<Clean
     }
     let color = match input.color.as_deref() {
         None => None,
-        Some(c) if COLORS.contains(&c) => Some(c.to_string()),
+        Some(c) if databases::is_color(c) => Some(c.to_string()),
         Some(c) => return Err(format!("Color desconocido: {c}")),
     };
     let repeat = input.repeat.as_ref().map(|r| check_repeat(r, &input.start[..10])).transpose()?;
@@ -1225,6 +1225,10 @@ mod tests {
         let mut with_color = input(None, Some("c"), "2026-10-21", "2026-10-21", true);
         with_color.color = Some("fucsia".to_string());
         assert!(create_entry(&conn, &with_color).is_err());
+        for ok in ["teal", "sand", "red"] {
+            with_color.color = Some(ok.to_string());
+            assert!(create_entry(&conn, &with_color).is_ok(), "{ok}");
+        }
         let mut long_note = input(None, Some("c"), "2026-10-21", "2026-10-21", true);
         long_note.note = Some("n".repeat(2001));
         assert!(create_entry(&conn, &long_note).is_err());

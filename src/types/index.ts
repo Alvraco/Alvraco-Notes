@@ -163,9 +163,28 @@ export type StatusGroup = "todo" | "doing" | "done";
 /** A text property shown as a link, a mail address or a phone number (Rust's `TEXT_FORMATS`). */
 export type TextFormat = "url" | "email" | "phone";
 
-/** Notion's tag colours (Rust's `databases::COLORS`). */
+/** The tag colours (Rust\'s `databases::COLORS` and `EXTRA_COLORS`). */
 export type TagColor =
-  "default" | "gray" | "brown" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink" | "red";
+  | "default"
+  | "gray"
+  | "brown"
+  | "orange"
+  | "yellow"
+  | "green"
+  | "blue"
+  | "purple"
+  | "pink"
+  | "red"
+  | "teal"
+  | "cyan"
+  | "sky"
+  | "indigo"
+  | "lavender"
+  | "magenta"
+  | "coral"
+  | "lime"
+  | "mint"
+  | "sand";
 
 /** A table footer calculation (Rust's `views::Calc`). */
 export type Calc =

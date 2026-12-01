@@ -12,10 +12,10 @@ import {
   unstamp,
 } from "../../lib/calendar";
 import { dayNumber } from "../../lib/date-utils";
-import type { CalendarEntry, EntryInput, TagColor } from "../../types";
+import type { CalendarEntry, EntryInput } from "../../types";
+import { TAG_COLORS } from "../database/property-types";
 import { TaskChecklist } from "../boards/TaskChecklist";
 import { RepeatField } from "./RepeatField";
-import { TAG_COLORS } from "../database/property-types";
 import { leaveOnEnter, toInput } from "./entry-input";
 import { t } from "../../lib/i18n.ts";
 
@@ -285,7 +285,7 @@ export function EntryEditor({
             aria-checked={entry.color === color}
             aria-label={label}
             title={label}
-            data-color={color satisfies TagColor}
+            data-color={color}
             onClick={() => void save({ color })}
           />
         ))}
