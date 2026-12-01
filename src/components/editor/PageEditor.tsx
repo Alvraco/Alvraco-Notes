@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EditorContent, useEditor, type Editor, type JSONContent } from "@tiptap/react";
-import { EditorState } from "@tiptap/pm/state";
+import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { Placeholder } from "@tiptap/extensions";
 import { contentExtensions } from "./editor-extensions";
 import { SyncedBlock } from "./SyncedBlock";
@@ -29,9 +29,10 @@ import { AiInline } from "../ai/AiInline";
 import {
   createDatabasePage,
   createPage,
-  getPageContent,
+  openPageContent,
   savePageContent,
 } from "../../lib/db-client";
+import { onSyncChanged } from "../../lib/sync-client.ts";
 import { deriveTitleFromDoc } from "../../lib/title";
 import { RENAME_EVENT, type RenameDetail } from "../../lib/rename";
 import type { PageSummary } from "../../types";
@@ -124,6 +125,46 @@ export function PageEditor({
     return el;
   });
 
+  const showNotice = useCallback((message: string) => {
+    setNotice(message);
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(null), NOTICE_DURATION_MS);
+  }, []);
+
+  // The token of the stored text that this editor last read or wrote: what a save hands back so that Rust can tell
+  // whether a text from another device came in since (and keep it as a copy instead of writing over it).
+  const baseRef = useRef<{ pageId: string; version: string } | null>(null);
+  // Saves sent and not answered yet: the stored text is then the editor's own, whatever its token says.
+  const savesInFlight = useRef(0);
+  // The unmount cleanup runs once, so the page-list callback is read through a ref.
+  const onPagesChangedRef = useRef(onPagesChanged);
+  useEffect(() => {
+    onPagesChangedRef.current = onPagesChanged;
+  }, [onPagesChanged]);
+
+  const persist = useCallback(
+    (targetPageId: string, content: JSONContent) => {
+      const base = baseRef.current?.pageId === targetPageId ? baseRef.current.version : null;
+      savesInFlight.current += 1;
+      return savePageContent(targetPageId, content, base)
+        .then((outcome) => {
+          if (baseRef.current?.pageId === targetPageId) baseRef.current.version = outcome.version;
+          if (outcome.conflict) {
+            showNotice(
+              t(
+                "Otro aparato cambió el texto de esta página mientras escribías: su versión se guardó como una página «(conflicto)».",
+              ),
+            );
+            onPagesChangedRef.current();
+          }
+        })
+        .finally(() => {
+          savesInFlight.current -= 1;
+        });
+    },
+    [showNotice],
+  );
+
   const flushPendingSave = useCallback(
     (content: JSONContent) => {
       const targetPageId = loadedPageIdRef.current;
@@ -131,12 +172,12 @@ export function PageEditor({
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = null;
       pendingContent.current = null;
-      void savePageContent(targetPageId, content).catch((err) =>
+      void persist(targetPageId, content).catch((err) =>
         console.error("Failed to save page content", err),
       );
       onTitleChange?.(targetPageId, deriveTitleFromDoc(content));
     },
-    [onTitleChange],
+    [onTitleChange, persist],
   );
 
   const scheduleSave = useCallback(
@@ -149,7 +190,7 @@ export function PageEditor({
       saveTimer.current = setTimeout(() => {
         pendingContent.current = null;
         saveTimer.current = null;
-        void savePageContent(targetPageId, content)
+        void persist(targetPageId, content)
           .then(() => {
             setSaveStatus("saved");
             if (savedBadgeTimer.current) clearTimeout(savedBadgeTimer.current);
@@ -162,7 +203,7 @@ export function PageEditor({
         onTitleChange?.(targetPageId, deriveTitleFromDoc(content));
       }, SAVE_DEBOUNCE_MS);
     },
-    [onTitleChange],
+    [onTitleChange, persist],
   );
 
   const editor = useEditor({
@@ -209,9 +250,10 @@ export function PageEditor({
 
     let cancelled = false;
     void (async () => {
-      const savedContent = await getPageContent(pageId);
+      const { content: savedContent, version } = await openPageContent(pageId);
       if (cancelled) return;
 
+      baseRef.current = { pageId, version };
       editor.commands.setContent(
         savedContent ?? (ownDatabaseId ? EMPTY_DATABASE_PAGE : EMPTY_CONTENT),
         {
@@ -230,6 +272,41 @@ export function PageEditor({
       cancelled = true;
     };
   }, [editor, pageId, flushPendingSave, ownDatabaseId]);
+
+  // Something arrived from another device. The text of the open page is read again only if the person has nothing
+  // waiting to be saved (nor a save on its way): otherwise the editor would keep showing, and next save, the text it
+  // had before. What it does not reload is kept by Rust as a copy when the editor saves (see `persist`).
+  useEffect(() => {
+    if (!editor) return;
+    return onSyncChanged(() => {
+      const pageNow = loadedPageIdRef.current;
+      const base = baseRef.current;
+      if (!pageNow || !base || base.pageId !== pageNow) return;
+      void openPageContent(pageNow)
+        .then(({ content, version }) => {
+          // the editor may have been taken down while the read was on its way (the page changed or closed)
+          if (editor.isDestroyed) return;
+          const idle = !saveTimer.current && savesInFlight.current === 0;
+          if (!idle || loadedPageIdRef.current !== pageNow || baseRef.current !== base) return;
+          if (!content || version === base.version) return;
+          // the same place in the new text (clamped), so that the cursor does not jump to the top
+          const { from, to } = editor.state.selection;
+          editor.commands.setContent(content, { emitUpdate: false });
+          const { doc, plugins } = editor.state;
+          const at = (pos: number) => doc.resolve(Math.min(pos, doc.content.size));
+          // the same fresh state as after a load (nothing to undo), with the selection kept
+          editor.view.updateState(
+            EditorState.create({
+              doc,
+              plugins,
+              selection: TextSelection.between(at(from), at(to)),
+            }),
+          );
+          base.version = version;
+        })
+        .catch((err) => console.error("Failed to read the page again", err));
+    });
+  }, [editor]);
 
   // Rust takes the links to a deleted page out of the stored documents; this does it in the open one, whose
   // autosave would otherwise write them back. Only pages that were in the list and are not now: a page just
@@ -255,7 +332,7 @@ export function PageEditor({
       // Remounting (page <-> database page, or switching between Notes and the Gestor) must
       // not drop an edit still waiting on the debounce, nor leave the sidebar with the old title.
       if (saveTimer.current && loadedPageIdRef.current && pendingContent.current) {
-        void savePageContent(loadedPageIdRef.current, pendingContent.current).catch((err) =>
+        void persist(loadedPageIdRef.current, pendingContent.current).catch((err) =>
           console.error("Failed to save page content", err),
         );
         onTitleChangeRef.current?.(
@@ -267,7 +344,7 @@ export function PageEditor({
       if (savedBadgeTimer.current) clearTimeout(savedBadgeTimer.current);
       if (noticeTimer.current) clearTimeout(noticeTimer.current);
     };
-  }, []);
+  }, [persist]);
 
   // The "Página" slash command runs outside React (items.ts), so it reaches
   // these through editor.storage rather than the EditorAppContext below —
@@ -292,12 +369,8 @@ export function PageEditor({
       onChildPageCreated(page);
       return page;
     };
-    bridge.notify = (message: string) => {
-      setNotice(message);
-      if (noticeTimer.current) clearTimeout(noticeTimer.current);
-      noticeTimer.current = setTimeout(() => setNotice(null), NOTICE_DURATION_MS);
-    };
-  }, [editor, pageId, onChildPageCreated, ownDatabaseId]);
+    bridge.notify = showNotice;
+  }, [editor, pageId, onChildPageCreated, ownDatabaseId, showNotice]);
   /* eslint-enable react-hooks/immutability */
 
   // A rename from the sidebar edits the title here, so it autosaves with the rest and nothing overwrites it.

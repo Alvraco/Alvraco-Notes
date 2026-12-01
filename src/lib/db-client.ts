@@ -39,9 +39,34 @@ export async function getPageContent(pageId: string): Promise<JSONContent | null
   return invoke<JSONContent | null>("get_page_content", { pageId });
 }
 
-/** Persists the page's Tiptap document. */
-export async function savePageContent(pageId: string, content: JSONContent): Promise<void> {
-  return invoke("save_page_content", { pageId, content });
+/** What the editor opens: the page's document and the token of this version of it. */
+export interface PageText {
+  content: JSONContent | null;
+  /** Hand it back to `savePageContent` as `base`; it changes whenever the stored text does. */
+  version: string;
+}
+
+/** What a save did: the token of the text just stored, and whether it had to keep another device's text as a copy. */
+export interface SaveOutcome {
+  version: string;
+  conflict: boolean;
+}
+
+/** The page's document with the token of the version read (the editor's way in; others use `getPageContent`). */
+export async function openPageContent(pageId: string): Promise<PageText> {
+  return invoke<PageText>("open_page_content", { pageId });
+}
+
+/**
+ * Persists the page's Tiptap document. With `base` (the token read or returned last), a text that arrived from
+ * another device since then is kept as a page «… (conflicto)» instead of being written over in silence.
+ */
+export async function savePageContent(
+  pageId: string,
+  content: JSONContent,
+  base?: string | null,
+): Promise<SaveOutcome> {
+  return invoke<SaveOutcome>("save_page_content", { pageId, content, base: base ?? null });
 }
 
 /** Returns a synced block's shared document, or null if no instance has been edited yet. */

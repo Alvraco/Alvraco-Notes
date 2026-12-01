@@ -575,22 +575,26 @@ fn keep_unseen_text(conn: &Connection, peer: &Peer, id: &str, incoming: &str) ->
     if !ours || !unseen || same {
         return Ok(false);
     }
-    as_ours(conn, || {
-        let (parent, row, kind): (Option<String>, Option<String>, String) = conn.query_row("SELECT parent_id, database_id, kind FROM pages WHERE id = ?1", [&page], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
-        // a row of a database or a database page cannot hold a plain page: the copy goes to the top level
-        let plain = row.is_none() && kind == "page";
-        let copy = db::insert_page(conn, if plain { parent.as_deref() } else { None }, None, "page")?;
-        conn.execute(
-            "UPDATE blocks SET content = ?1 WHERE page_id = ?2 AND parent_id IS NULL AND type = 'doc'",
-            [&content, &copy.id],
-        )?;
-        let title: String = db::derive_page_title(conn, &page)?.chars().take(150).collect();
-        let name = format!("{title} ({})", crate::lang::pick("conflicto", "conflict"));
-        db::rename_page(conn, &copy.id, &name).map_err(rusqlite::Error::InvalidParameterName)
-    })?;
+    as_ours(conn, || keep_as_conflict_page(conn, &page, &content))?;
     Ok(true)
+}
+
+/// Keeps `content` (a text that is about to be written over) as a new page «… (conflicto)» next to `page`, so that
+/// nothing written is lost in silence. It travels to the other devices like any new page.
+pub(crate) fn keep_as_conflict_page(conn: &Connection, page: &str, content: &str) -> rusqlite::Result<()> {
+    let (parent, row, kind): (Option<String>, Option<String>, String) = conn.query_row("SELECT parent_id, database_id, kind FROM pages WHERE id = ?1", [page], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
+    // a row of a database or a database page cannot hold a plain page: the copy goes to the top level
+    let plain = row.is_none() && kind == "page";
+    let copy = db::insert_page(conn, if plain { parent.as_deref() } else { None }, None, "page")?;
+    conn.execute(
+        "UPDATE blocks SET content = ?1 WHERE page_id = ?2 AND parent_id IS NULL AND type = 'doc'",
+        [content, copy.id.as_str()],
+    )?;
+    let title: String = db::derive_page_title(conn, page)?.chars().take(150).collect();
+    let name = format!("{title} ({})", crate::lang::pick("conflicto", "conflict"));
+    db::rename_page(conn, &copy.id, &name).map_err(rusqlite::Error::InvalidParameterName)
 }
 
 fn set_column(table: &Table, values: &mut Option<Vec<Sql>>, column: &str, to: Sql) {
@@ -1541,6 +1545,92 @@ mod tests {
 
     fn parent_of(conn: &Connection, page: &str) -> Option<String> {
         conn.query_row("SELECT parent_id FROM pages WHERE id = ?1", [page], |r| r.get(0)).unwrap()
+    }
+
+    /// The pages whose text holds `needle`, apart from `except`.
+    fn pages_holding(conn: &Connection, needle: &str, except: &str) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT page_id FROM blocks WHERE type = 'doc' AND content LIKE ?1 AND page_id <> ?2").unwrap();
+        stmt.query_map([format!("%{needle}%"), except.to_string()], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// Found on the real devices: the page is open on `a`, whose editor shows the text it read; `b` writes the page
+    /// and syncs; the text lands in `a`'s database, but the editor does not know and its next autosave wrote over
+    /// it. The other device then took that as the newer text and the line that `b` wrote was nowhere any more, not
+    /// even as a copy (`a` had already received it, so `b` had no reason to keep it).
+    #[test]
+    fn an_editor_that_saves_after_a_text_arrived_keeps_the_one_it_replaces_as_a_copy() {
+        let (a, b, ids) = synced_pair();
+        let opened = db::open_page_content(&a, &ids.page).unwrap();
+        pause();
+        db::save_page_content(&b, &ids.page, &doc("la línea del otro aparato")).unwrap();
+        exchange(&a, &b);
+        assert_eq!(db::get_page_content(&a, &ids.page).unwrap().unwrap(), doc("la línea del otro aparato"));
+        pause();
+        // the editor, which still shows what it read, saves
+        let editor = doc("lo que escribe el editor que no lo sabía");
+        let saved = db::save_page_content_checked(&a, &ids.page, &editor, Some(&opened.version)).unwrap();
+        assert!(saved.conflict, "the text of the other device was written over without being kept");
+        assert_eq!(db::get_page_content(&a, &ids.page).unwrap().unwrap(), editor, "the editor's text is the later one");
+        exchange(&a, &b);
+        for conn in [&a, &b] {
+            assert_eq!(db::get_page_content(conn, &ids.page).unwrap().unwrap(), editor);
+            let copies = pages_holding(conn, "la línea del otro aparato", &ids.page);
+            assert_eq!(copies.len(), 1, "exactly one copy of the text that was written over, on both devices");
+            assert!(db::derive_page_title(conn, &copies[0]).unwrap().contains("onflict"));
+        }
+    }
+
+    /// Nothing is a conflict unless a text from another device came in since the editor read the page: its own
+    /// saves one after the other, what this device itself wrote in between, no base at all (an importer), and the
+    /// same text arriving.
+    #[test]
+    fn an_editor_save_is_not_a_conflict_unless_another_device_wrote_in_between() {
+        let (a, b, ids) = synced_pair();
+        let pages = |conn: &Connection| -> i64 { conn.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0)).unwrap() };
+        let before = pages(&a);
+        // its own saves, one after the other, each with the token of the last
+        let opened = db::open_page_content(&a, &ids.page).unwrap();
+        pause();
+        let first = db::save_page_content_checked(&a, &ids.page, &doc("uno"), Some(&opened.version)).unwrap();
+        pause();
+        let second = db::save_page_content_checked(&a, &ids.page, &doc("dos"), Some(&first.version)).unwrap();
+        assert!(!first.conflict && !second.conflict && first.version != second.version);
+        // this device changing the text itself (the sidebar rename, the AI, a checklist) is not "another device"
+        pause();
+        db::rename_page(&a, &ids.page, "renombrada aquí").unwrap();
+        let third = db::save_page_content_checked(&a, &ids.page, &doc("tres"), Some(&second.version)).unwrap();
+        assert!(!third.conflict);
+        // a text from the other device arrives; with no base the save is as it always was
+        pause();
+        db::save_page_content(&b, &ids.page, &doc("del otro")).unwrap();
+        exchange(&a, &b);
+        pause();
+        let blind = db::save_page_content_checked(&a, &ids.page, &doc("sin base"), None).unwrap();
+        assert!(!blind.conflict);
+        // and a text that arrives equal to the one the editor saves keeps no copy
+        pause();
+        db::save_page_content(&b, &ids.page, &doc("igual")).unwrap();
+        exchange(&a, &b);
+        let same = db::save_page_content_checked(&a, &ids.page, &doc("igual"), Some(&blind.version)).unwrap();
+        assert!(!same.conflict);
+        assert_eq!(pages(&a), before, "no copy was made");
+    }
+
+    /// A text that is refused is refused before anything is kept: no copy of the other text is left behind.
+    #[test]
+    fn a_refused_editor_save_leaves_no_copy() {
+        let (a, b, ids) = synced_pair();
+        let opened = db::open_page_content(&a, &ids.page).unwrap();
+        pause();
+        db::save_page_content(&b, &ids.page, &doc("del otro")).unwrap();
+        exchange(&a, &b);
+        let pages: i64 = a.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0)).unwrap();
+        assert!(db::save_page_content_checked(&a, &ids.page, &json!({"type": "nope"}), Some(&opened.version)).is_err());
+        assert_eq!(a.query_row("SELECT COUNT(*) FROM pages", [], |r| r.get::<_, i64>(0)).unwrap(), pages);
+        assert_eq!(db::get_page_content(&a, &ids.page).unwrap().unwrap(), doc("del otro"));
     }
 
     /// Of the six cases a conflict can take, the ones settled by the greater stamp alone: the later of two edits

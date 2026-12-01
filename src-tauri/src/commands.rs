@@ -36,11 +36,20 @@ pub fn get_page_content(state: State<DbState>, page_id: String) -> Result<Option
     db::get_page_content(&conn, &page_id).map_err(|e| e.to_string())
 }
 
+/// What the editor opens: the page's text and the token of this version of it (see `save_page_content`).
 #[tauri::command]
-pub fn save_page_content(state: State<DbState>, page_id: String, content: Value) -> Result<(), String> {
+pub fn open_page_content(state: State<DbState>, page_id: String) -> Result<db::PageText, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    db::open_page_content(&conn, &page_id).map_err(|e| e.to_string())
+}
+
+/// The editor's save. `base` is the token it read the page with (or got from its last save): a text that arrived from
+/// another device since then is kept as a page «… (conflicto)» instead of being written over in silence.
+#[tauri::command]
+pub fn save_page_content(state: State<DbState>, page_id: String, content: Value, base: Option<String>) -> Result<db::SaveOutcome, String> {
     // the text has the editor's own undo; autosaves would bury the history
     let conn = state.0.lock().map_err(|e| e.to_string())?.untracked();
-    db::save_page_content(&conn, &page_id, &content)
+    db::save_page_content_checked(&conn, &page_id, &content, base.as_deref())
 }
 
 #[tauri::command]

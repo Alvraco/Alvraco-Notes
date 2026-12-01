@@ -1359,6 +1359,8 @@ export const en: Record<string, string> = {
     "{n} items were not sent because they were too big.",
   "{n} textos se editaron a la vez en los dos aparatos: el anterior se guardó como página «(conflicto)».":
     "{n} texts were edited on both devices at once: the earlier one was kept as a page marked (conflict).",
+  "Otro aparato cambió el texto de esta página mientras escribías: su versión se guardó como una página «(conflicto)».":
+    "Another device changed the text of this page while you were typing: its version was kept as a page marked (conflict).",
   "{n} páginas borradas aquí volvieron porque se cambiaron después en el otro aparato.":
     "{n} pages deleted here came back because they were changed afterwards on the other device.",
   "{n} páginas se borraron aquí porque se habían borrado en el otro aparato.":

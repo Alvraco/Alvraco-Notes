@@ -1086,12 +1086,93 @@ pub(crate) fn check_page_doc(content: &Value, kind: Option<&str>) -> Result<(), 
     Ok(())
 }
 
+/// A page's text as the editor opens it, with the token of the version it read: what it hands back when it saves, so
+/// that a text that arrived from another device in between is not written over without a trace.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PageText {
+    pub content: Option<Value>,
+    pub version: String,
+}
+
+/// What a checked save did.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveOutcome {
+    /// The token of the text just stored: the base of the editor's next save.
+    pub version: String,
+    /// The text on disk had come from another device since the editor read it, and was not the same: it was kept as
+    /// a page «… (conflicto)» before the editor's text took its place.
+    pub conflict: bool,
+}
+
+/// The text row of a page with its content and the stamp of its last change (empty if it has none yet).
+fn text_row(conn: &Connection, page_id: &str) -> rusqlite::Result<Option<(String, String, String)>> {
+    conn.query_row(
+        "SELECT b.id, b.content, coalesce(m.hlc, '')
+         FROM blocks b LEFT JOIN sync_meta m ON m.tbl = 'blocks' AND m.key = json_array(b.id)
+         WHERE b.page_id = ?1 AND b.parent_id IS NULL AND b.type = 'doc' LIMIT 1",
+        [page_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+}
+
+/// The page's text and the token of this version of it (the stamp of its last change; empty when there is no text).
+pub fn open_page_content(conn: &Connection, page_id: &str) -> rusqlite::Result<PageText> {
+    Ok(match text_row(conn, page_id)? {
+        Some((_, content, version)) => PageText {
+            content: serde_json::from_str(&content).ok(),
+            version,
+        },
+        None => PageText {
+            content: None,
+            version: String::new(),
+        },
+    })
+}
+
+/// The editor's save. `base` is the token it got when it read the page (or from its last save). If the text on disk
+/// has another token and its last change came from another device (it arrived by syncing while the page was open),
+/// the editor never saw it: the editor's text still takes its place (it is the later one, like in any conflict), but
+/// the one it replaces is kept as a page «… (conflicto)». What this device wrote itself, or no `base` at all (an
+/// importer, the AI), is saved as always.
+pub fn save_page_content_checked(conn: &Connection, page_id: &str, content: &Value, base: Option<&str>) -> Result<SaveOutcome, String> {
+    let kind: Option<String> = conn
+        .query_row("SELECT kind FROM pages WHERE id = ?1", [page_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    // before anything is kept, so that a text that is refused leaves no copy behind
+    check_page_doc(content, kind.as_deref())?;
+    let mut conflict = false;
+    if let Some(base) = base {
+        let stored = text_row(conn, page_id).map_err(|e| e.to_string())?;
+        if let Some((_, stored_content, stamp)) = stored.filter(|(_, _, stamp)| stamp != base) {
+            let own = crate::sync::device_id(conn).map_err(|e| e.to_string())?;
+            let from_elsewhere = stamp.parse::<crate::hlc::Hlc>().is_ok_and(|h| h.device != own);
+            let same = serde_json::from_str::<Value>(&stored_content).ok().as_ref() == Some(content);
+            if from_elsewhere && !same {
+                crate::sync_apply::keep_as_conflict_page(conn, page_id, &stored_content).map_err(|e| e.to_string())?;
+                conflict = true;
+            }
+        }
+    }
+    store_page_content(conn, page_id, content)?;
+    let version = text_row(conn, page_id).map_err(|e| e.to_string())?.map_or_else(String::new, |(_, _, stamp)| stamp);
+    Ok(SaveOutcome { version, conflict })
+}
+
 pub fn save_page_content(conn: &Connection, page_id: &str, content: &Value) -> Result<(), String> {
     let kind: Option<String> = conn
         .query_row("SELECT kind FROM pages WHERE id = ?1", [page_id], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
     check_page_doc(content, kind.as_deref())?;
+    store_page_content(conn, page_id, content)
+}
+
+/// Writes the text of a page that `check_page_doc` has already accepted.
+fn store_page_content(conn: &Connection, page_id: &str, content: &Value) -> Result<(), String> {
     let content_str = serde_json::to_string(content).expect("Value serialization cannot fail");
 
     let existing_block_id: Option<String> = conn
