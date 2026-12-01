@@ -358,8 +358,10 @@ impl<H: Host> Node<H> {
                     let _permit = permit;
                     if let Ok(connecting) = incoming.accept() {
                         if let Ok(conn) = connecting.await {
-                            // an error here ends only this connection: there is nobody to tell
-                            let _ = Self::handle(&host, &offer, &name, conn).await;
+                            // an error here ends only this connection: there is nobody to tell, so it goes to the log
+                            if let Err(e) = Self::handle(&host, &offer, &name, conn).await {
+                                eprintln!("sync: a session this device answered ended with an error: {e}");
+                            }
                         }
                     }
                 });
@@ -636,8 +638,14 @@ async fn run_sync<H: Host>(host: &H, conn: &Connection, dialer: bool, peer: &str
         if wait.is_zero() {
             return Err("La sincronización se alargó demasiado y se cortó".to_string());
         }
-        let Some(msg) = read_frame::<Msg>(&mut recv, wait, MAX_FRAME).await? else {
-            return Err("El otro aparato cortó la conexión".to_string());
+        let msg = match read_frame::<Msg>(&mut recv, wait, MAX_FRAME).await {
+            Ok(Some(msg)) => msg,
+            // The caller closes the connection as soon as it has our goodbye, and may do so before we read its own.
+            // We sent ours only when we had everything and had served everything: it is the end, not a failure.
+            Ok(None) if !dialer && sent_bye => break,
+            Err(_) if !dialer && sent_bye && conn.close_reason().is_some() => break,
+            Ok(None) => return Err("El otro aparato cortó la conexión".to_string()),
+            Err(e) => return Err(e),
         };
         if msg == Msg::Bye {
             got_bye = true;
@@ -673,6 +681,8 @@ mod tests {
     struct TestHost {
         db: Arc<Mutex<Db>>,
         files: PathBuf,
+        /// What `synced` was told, in order.
+        told: Arc<Mutex<Vec<Summary>>>,
     }
 
     impl Host for TestHost {
@@ -682,6 +692,9 @@ mod tests {
         }
         fn files(&self) -> PathBuf {
             self.files.clone()
+        }
+        fn synced(&self, summary: &Summary) {
+            self.told.lock().unwrap().push(summary.clone());
         }
     }
 
@@ -693,6 +706,7 @@ mod tests {
         TestHost {
             db: Arc::new(Mutex::new(conn)),
             files: std::env::temp_dir().join(format!("albaro-net-{}", uuid::Uuid::new_v4())),
+            told: Arc::new(Mutex::new(vec![])),
         }
     }
 
@@ -978,6 +992,62 @@ mod tests {
                 n.stop().await;
             }
         });
+    }
+
+    /// The caller closes the connection as soon as it has the goodbye of the one that answers; that one may not have
+    /// read the caller's own goodbye yet and sees the connection gone. It has everything it needs by then (it sent its
+    /// own goodbye only when it was done), so the session ended well: it notes the sync and tells the page.
+    #[test]
+    fn a_session_ends_well_for_the_one_that_answers_when_the_caller_leaves_before_its_goodbye_is_read() {
+        let (ha, hb) = (host(), host());
+        run(async {
+            let (a, b) = (node(&ha, "Portátil").await, node(&hb, "Móvil").await);
+            {
+                let conn = hb.db.lock().unwrap();
+                let page = db::create_page(&conn, None).unwrap();
+                db::save_page_content(
+                    &conn,
+                    &page.id,
+                    &json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "una frase larga de corrido"}]}]}),
+                )
+                .unwrap();
+            }
+            pair(&a, &b).await.unwrap();
+            // a caller that does the whole conversation, never says goodbye and leaves
+            let (key, addrs) = hb.with_db(|c| peer_target(c, &device(&ha))).unwrap().unwrap();
+            let target = addrs.iter().fold(EndpointAddr::new(key), |t, addr| t.with_ip_addr(*addr));
+            let conn = connect(&b.endpoint, target, SYNC_ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let files = hb.files();
+            let mut session = hb.with_db(|c| Session::new(c, files)).unwrap();
+            write_frame(&mut send, &session.hello()).await.unwrap();
+            let mut got_bye = false;
+            while !(got_bye && session.done()) {
+                let msg: Msg = read_frame(&mut recv, Duration::from_secs(5), MAX_FRAME).await.unwrap().expect("the answer goes on");
+                if msg == Msg::Bye {
+                    got_bye = true;
+                    continue;
+                }
+                for reply in hb.with_db(|c| session.receive(c, msg)).unwrap() {
+                    write_frame(&mut send, &reply).await.unwrap();
+                }
+            }
+            conn.close(0u32.into(), b"done");
+            // the one that answered finishes: it notes the sync and tells the page what it took in
+            let started = Instant::now();
+            while ha.told.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let told = ha.told.lock().unwrap().clone();
+            assert_eq!(told.len(), 1, "a was told once that a session ended well");
+            assert!(told.first().is_some_and(|s| s.applied > 0), "{told:?}");
+            let last: String = ha.db.lock().unwrap().query_row("SELECT last_sync FROM sync_peers", [], |r| r.get(0)).unwrap();
+            assert!(!last.is_empty(), "the sync is noted");
+            a.stop().await;
+            b.stop().await;
+        });
+        let _ = std::fs::remove_dir_all(&ha.files);
+        let _ = std::fs::remove_dir_all(&hb.files);
     }
 
     /// A connection that opens and never greets is given up after a few seconds (not a minute) and tried once more
