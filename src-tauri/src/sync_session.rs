@@ -85,6 +85,12 @@ pub(crate) struct Summary {
     pub dropped: u32,
     /// Rows the other device did not send for being too big.
     pub oversized: u32,
+    /// Texts of this device that lost and were kept as a page «… (conflicto)».
+    pub conflicts: u32,
+    /// Pages deleted here that came back because the other device changed them afterwards.
+    pub revived: u32,
+    /// Pages deleted here because they were deleted on the other device.
+    pub removed: u32,
     /// Attachments brought from the other device.
     pub files: u32,
     /// Attachments the other device did not have either.
@@ -267,6 +273,9 @@ impl Session {
         self.summary.applied += report.applied;
         self.summary.older += report.older;
         self.summary.rejected += report.rejected;
+        self.summary.conflicts += report.conflicts;
+        self.summary.revived += report.revived;
+        self.summary.removed += report.removed;
         self.waiting = report.pending;
         self.ahead = batch.next.or(self.ahead.take());
         if batch.more {
@@ -534,6 +543,44 @@ mod tests {
             .collect();
         all.sort();
         all
+    }
+
+    /// The summary says what the sync decided for the person, on the device it happened on: a text that lost and was
+    /// kept as a copy, a page deleted here that came back, a page that went because it was deleted on the other.
+    #[test]
+    fn the_summary_counts_what_was_decided_for_the_person() {
+        let (a, b) = (device(), device());
+        pair(&a, &b);
+        let (kept, edited, deleted) = (
+            db::create_page(&a, None).unwrap().id,
+            db::create_page(&a, None).unwrap().id,
+            db::create_page(&a, None).unwrap().id,
+        );
+        sync(&a, &b);
+        let count = |s: &Summary| (s.conflicts, s.revived, s.removed);
+
+        // a text written on both: a's loses, and only a makes the copy
+        db::save_page_content(&a, &kept, &doc("«de a»")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db::save_page_content(&b, &kept, &doc("«de b»")).unwrap();
+        let (_, sa, sb) = talk(&a, &b, None).unwrap();
+        assert_eq!((count(&sa), count(&sb)), ((1, 0, 0), (0, 0, 0)), "{sa:?} {sb:?}");
+
+        // a deletes a page and b changes the page itself (its icon) afterwards: it comes back on a (the later
+        // action wins), b loses nothing. (A text written under a deleted page does not bring it back: see `removed`.)
+        db::delete_page(&a, &edited).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db::set_page_icon(&b, &edited, Some("📌")).unwrap();
+        let (_, sa, sb) = talk(&a, &b, None).unwrap();
+        assert_eq!((count(&sa), count(&sb)), ((0, 1, 0), (0, 0, 0)), "{sa:?} {sb:?}");
+
+        // a deletes a page nobody touched: it goes from b, which is told
+        db::delete_page(&a, &deleted).unwrap();
+        let (_, sa, sb) = talk(&a, &b, None).unwrap();
+        assert_eq!((count(&sa), count(&sb)), ((0, 0, 0), (0, 0, 1)), "{sa:?} {sb:?}");
+        // and nothing is told twice
+        let (_, sa, sb) = talk(&a, &b, None).unwrap();
+        assert_eq!((count(&sa), count(&sb)), ((0, 0, 0), (0, 0, 0)));
     }
 
     /// The same text edited on both devices before they met: the later one stays on both, and the one it

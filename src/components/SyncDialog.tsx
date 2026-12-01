@@ -12,6 +12,7 @@ import {
   syncPair,
   syncSetEnabled,
   syncSetName,
+  onSyncChanged,
   syncStatus,
   type SyncPeer,
   type SyncStatus,
@@ -39,6 +40,26 @@ function describe(s: SyncSummary): string[] {
       : t("Ya estaba todo al día."),
   ];
   if (s.files > 0) lines.push(t("{n} archivos recibidos.", { n: s.files }));
+  // what the sync decided for the person: nothing written is lost in silence, and what went is said
+  if (s.conflicts > 0)
+    lines.push(
+      t(
+        "{n} textos se editaron a la vez en los dos aparatos: el anterior se guardó como página «(conflicto)».",
+        { n: s.conflicts },
+      ),
+    );
+  if (s.revived > 0)
+    lines.push(
+      t("{n} páginas borradas aquí volvieron porque se cambiaron después en el otro aparato.", {
+        n: s.revived,
+      }),
+    );
+  if (s.removed > 0)
+    lines.push(
+      t("{n} páginas se borraron aquí porque se habían borrado en el otro aparato.", {
+        n: s.removed,
+      }),
+    );
   if (s.rejected + s.dropped > 0)
     lines.push(t("{n} cambios no válidos se descartaron.", { n: s.rejected + s.dropped }));
   if (s.filesMissing > 0)
@@ -112,6 +133,8 @@ export function SyncDialog({
       .catch(() => setFirewallNeeded(false));
   }, []);
   useEffect(checkFirewall, [checkFirewall]);
+  // a sync that the other device started while this panel is open: say what it did
+  useEffect(() => onSyncChanged((summary) => setNotice(describe(summary))), []);
   // while the dialog is open, the other device can pair at any moment
   useEffect(() => {
     const timer = window.setInterval(refresh, 2000);

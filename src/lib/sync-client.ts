@@ -27,6 +27,12 @@ export interface SyncSummary {
   rejected: number;
   dropped: number;
   oversized: number;
+  /** Texts of this device that lost and were kept as a page «… (conflicto)». */
+  conflicts: number;
+  /** Pages deleted here that came back because the other device changed them afterwards. */
+  revived: number;
+  /** Pages deleted here because they had been deleted on the other device. */
+  removed: number;
   files: number;
   filesMissing: number;
   filesRefused: number;
@@ -48,7 +54,7 @@ export const syncAllowFirewall = () => invoke<void>("sync_allow_firewall");
 export const syncForget = (peer: string) => invoke<void>("sync_forget", { peer });
 
 /** Something arrived from another device (a sync that was started there or here): read again what is shown. */
-export function onSyncChanged(callback: () => void): () => void {
-  const off = listen("sync-changed", callback);
+export function onSyncChanged(callback: (summary: SyncSummary) => void): () => void {
+  const off = listen<SyncSummary>("sync-changed", (e) => callback(e.payload));
   return () => void off.then((stop) => stop()).catch(console.error);
 }

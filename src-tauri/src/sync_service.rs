@@ -38,7 +38,7 @@ impl Host for AppHost {
     fn synced(&self, summary: &Summary) {
         if summary.applied > 0 {
             // the page reads again what it shows
-            let _ = self.0.emit("sync-changed", ());
+            let _ = self.0.emit("sync-changed", summary);
         }
     }
 }

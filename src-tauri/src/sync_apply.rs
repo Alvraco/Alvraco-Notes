@@ -69,6 +69,12 @@ pub(crate) struct Report {
     pub rejected: u32,
     /// Why, for the first few.
     pub reasons: Vec<String>,
+    /// Texts of this device that lost to the other device's and were kept as a page «… (conflicto)».
+    pub conflicts: u32,
+    /// Pages deleted here that came back because the other device changed them after the deletion.
+    pub revived: u32,
+    /// Pages deleted here because the other device deleted them (what was written here since is gone with them).
+    pub removed: u32,
     /// Rows that need another one that is not here (yet): offer them again with the next batch.
     pub pending: Vec<Change>,
     /// What the first few of them wait for.
@@ -84,8 +90,22 @@ impl Report {
     }
 }
 
+/// What a change that went in decided for the person (counted once it is stored, not when it is tried).
+#[derive(Default)]
+struct Notes {
+    conflicts: u32,
+    revived: u32,
+    removed: u32,
+}
+
+/// What `settle` needs to know about the change that is arriving, and where it says what it decided.
+struct Arrival<'a> {
+    peer: Option<&'a Peer<'a>>,
+    notes: Notes,
+}
+
 enum Outcome {
-    Applied,
+    Applied(Notes),
     Older,
     Rejected(String),
     Pending(String),
@@ -428,7 +448,7 @@ fn settle(
     row: &Map<String, Value>,
     hlc: &str,
     values: &mut Option<Vec<Sql>>,
-    peer: Option<&Peer>,
+    arrival: &mut Arrival,
 ) -> rusqlite::Result<Option<String>> {
     let t = |column: &str| text(row, column);
     let own = Ok(Some(hlc.to_string()));
@@ -525,8 +545,8 @@ fn settle(
                 return Ok(None);
             }
             as_ours(conn, || conn.execute(&format!("DELETE {text} AND id > ?2"), [page, id]).map(|_| ()))?;
-            if let (Some(peer), Some(content)) = (peer, t("content")) {
-                keep_unseen_text(conn, peer, id, content)?;
+            if let (Some(peer), Some(content)) = (arrival.peer, t("content")) {
+                arrival.notes.conflicts += u32::from(keep_unseen_text(conn, peer, id, content)?);
             }
             own
         }
@@ -537,7 +557,7 @@ fn settle(
 /// The text with this id, as this device has it, is about to be overwritten by `incoming`: if it is ours (not
 /// written by the device it comes from), that device has not seen it and it is not the same text, it becomes a
 /// page of its own.
-fn keep_unseen_text(conn: &Connection, peer: &Peer, id: &str, incoming: &str) -> rusqlite::Result<()> {
+fn keep_unseen_text(conn: &Connection, peer: &Peer, id: &str, incoming: &str) -> rusqlite::Result<bool> {
     let key = serde_json::json!([id]).to_string();
     let local: Option<(String, String, String)> = conn
         .query_row(
@@ -546,14 +566,14 @@ fn keep_unseen_text(conn: &Connection, peer: &Peer, id: &str, incoming: &str) ->
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((page, content, stamp)) = local else { return Ok(()) };
+    let Some((page, content, stamp)) = local else { return Ok(false) };
     let ours = stamp.parse::<Hlc>().is_ok_and(|h| h.device != peer.device);
     let unseen = peer
         .seen
         .is_none_or(|c| (stamp.as_str(), "blocks", key.as_str()) > (c.hlc.as_str(), c.tbl.as_str(), c.key.as_str()));
     let same = serde_json::from_str::<Value>(&content).ok() == serde_json::from_str::<Value>(incoming).ok();
     if !ours || !unseen || same {
-        return Ok(());
+        return Ok(false);
     }
     as_ours(conn, || {
         let (parent, row, kind): (Option<String>, Option<String>, String) = conn.query_row("SELECT parent_id, database_id, kind FROM pages WHERE id = ?1", [&page], |r| {
@@ -569,7 +589,8 @@ fn keep_unseen_text(conn: &Connection, peer: &Peer, id: &str, incoming: &str) ->
         let title: String = db::derive_page_title(conn, &page)?.chars().take(150).collect();
         let name = format!("{title} ({})", crate::lang::pick("conflicto", "conflict"));
         db::rename_page(conn, &copy.id, &name).map_err(rusqlite::Error::InvalidParameterName)
-    })
+    })?;
+    Ok(true)
 }
 
 fn set_column(table: &Table, values: &mut Option<Vec<Sql>>, column: &str, to: Sql) {
@@ -606,20 +627,24 @@ fn check_and_write(conn: &Connection, tables: &mut Tables, change: &Change, peer
         _ => return Err(reject("A deletion has no row and a row is not a deletion")),
     };
     // the greater stamp wins; the same one is the same change (an echo)
-    let local: Option<String> = conn
-        .query_row("SELECT hlc FROM sync_meta WHERE tbl = ?1 AND key = ?2", [&change.tbl, &change.key], |r| r.get(0))
+    let local: Option<(String, bool)> = conn
+        .query_row("SELECT hlc, deleted FROM sync_meta WHERE tbl = ?1 AND key = ?2", [&change.tbl, &change.key], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    if local.and_then(|l| l.parse::<Hlc>().ok()).is_some_and(|l| l >= hlc) {
+    let was_deleted = local.as_ref().map(|(_, deleted)| *deleted);
+    if local.and_then(|(l, _)| l.parse::<Hlc>().ok()).is_some_and(|l| l >= hlc) {
         return Ok(Outcome::Older);
     }
     if let Some(row) = &change.row {
         semantic(conn, &change.tbl, row)?;
     }
     conn.execute_batch("SAVEPOINT sync_row")?;
+    let mut arrival = Arrival { peer, notes: Notes::default() };
     let written = (|| -> rusqlite::Result<bool> {
         let mut stamp = change.hlc.clone();
         if let Some(row) = &change.row {
-            match settle(conn, table, &change.tbl, row, &change.hlc, &mut values, peer)? {
+            match settle(conn, table, &change.tbl, row, &change.hlc, &mut values, &mut arrival)? {
                 Some(own) => stamp = own,
                 None => return Ok(false),
             }
@@ -639,7 +664,15 @@ fn check_and_write(conn: &Connection, tables: &mut Tables, change: &Change, peer
     match written {
         Ok(stored) => {
             conn.execute_batch("RELEASE sync_row")?;
-            Ok(if stored { Outcome::Applied } else { Outcome::Older })
+            if !stored {
+                return Ok(Outcome::Older);
+            }
+            let mut notes = arrival.notes;
+            if change.tbl == "pages" {
+                notes.revived += u32::from(!change.deleted && was_deleted == Some(true));
+                notes.removed += u32::from(change.deleted && was_deleted == Some(false));
+            }
+            Ok(Outcome::Applied(notes))
         }
         Err(e) => {
             conn.execute_batch("ROLLBACK TO sync_row; RELEASE sync_row")?;
@@ -673,8 +706,11 @@ pub(crate) fn apply(conn: &Connection, changes: Vec<Change>, peer: Option<&Peer>
         let mut progress = false;
         for change in todo {
             match try_one(conn, &mut tables, &change, peer)? {
-                Outcome::Applied => {
+                Outcome::Applied(notes) => {
                     report.applied += 1;
+                    report.conflicts += notes.conflicts;
+                    report.revived += notes.revived;
+                    report.removed += notes.removed;
                     progress = true;
                 }
                 Outcome::Older => report.older += 1,
