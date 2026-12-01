@@ -663,12 +663,24 @@
 }
 
 .editor-notice {
+  /* stays at the bottom edge of what is on screen: after a long text (and with the keyboard up) it would be out of sight */
+  position: sticky;
+  bottom: 0.5rem;
+  z-index: 1;
+  background: var(--bg-popover);
   margin: 0.5em 0 0;
   padding: 0.5em 0.8em;
   border: 1px solid var(--danger);
   border-radius: 6px;
   color: var(--danger);
   font-size: 0.85em;
+}
+
+/* under a finger the bar over the keyboard (MobileEditorBar) covers the foot of the window */
+@media (pointer: coarse) {
+  .editor-notice {
+    bottom: calc(var(--touch-min, 44px) + 0.75rem);
+  }
 }
 
 /* Syntax colours for the dark theme (GitHub dark palette). */
