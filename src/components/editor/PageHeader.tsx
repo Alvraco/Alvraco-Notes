@@ -30,7 +30,6 @@ const SEASON_LABELS: Record<Season, string> = {
   christmas: t("Navidad"),
   halloween: t("Halloween"),
   easter: t("Semana Santa"),
-  anniversary: t("Aniversario"),
 };
 
 /** What a cover is made of: one of Notion's colours, a season's colours, or an uploaded image (Rust's `valid_cover`). */
@@ -46,7 +45,10 @@ export function PageCover({ cover }: { cover: string }) {
     kind === "color"
       ? { background: `var(--tag-${value})` }
       : kind === "season"
-        ? { background: seasonGradient(value as Season) }
+        ? // A season that no longer exists (an old cover) just shows no art.
+          (SEASONS as readonly string[]).includes(value)
+          ? { background: seasonGradient(value as Season) }
+          : undefined
         : url
           ? { backgroundImage: `url("${url}")` }
           : undefined;

@@ -808,7 +808,7 @@ pub fn list_pages(conn: &Connection) -> rusqlite::Result<Vec<PageSummary>> {
 }
 
 /// The covers a page can have: one of Notion's colours, the palette of a season, or an uploaded image.
-const COVER_SEASONS: [&str; 9] = ["spring", "summer", "summerSun", "autumn", "winter", "christmas", "halloween", "easter", "anniversary"];
+const COVER_SEASONS: [&str; 8] = ["spring", "summer", "summerSun", "autumn", "winter", "christmas", "halloween", "easter"];
 
 pub(crate) fn valid_cover(cover: &str) -> bool {
     match cover.split_once(':') {

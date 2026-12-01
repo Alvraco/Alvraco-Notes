@@ -43,8 +43,6 @@ export const SEASON_COLOURS: Record<Season, SeasonColours> = {
   halloween: { hue: 50, chroma: 0.17, tint: 305, tintChroma: 0.03, strip: [50, 305, 140] },
   // Lilac on pale yellow, into gold.
   easter: { hue: 295, chroma: 0.13, tint: 95, tintChroma: 0.022, strip: [295, 320, 90] },
-  // Pink.
-  anniversary: { hue: 350, chroma: 0.16, tint: 20, tintChroma: 0.018, strip: [350, 330, 10] },
 };
 
 export type Mode = "light" | "dark";

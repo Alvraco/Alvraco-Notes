@@ -944,7 +944,6 @@ export const en: Record<string, string> = {
   Navidad: "Christmas",
   Halloween: "Halloween",
   "Semana Santa": "Easter",
-  Aniversario: "Anniversary",
   "Elegir un icono": "Choose an icon",
   Emoji: "Emoji",
   Iconos: "Icons",
