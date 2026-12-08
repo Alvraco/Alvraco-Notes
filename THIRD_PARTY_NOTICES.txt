@@ -14,7 +14,7 @@ downloaded when a map is viewed and are not bundled.
 
 anyhow 1.0.104, dtoa 1.0.11, dyn-clone 1.0.20, erased-serde 0.4.10, itoa 1.0.18, proc-macro2
 1.0.107, quote 1.0.47, ref-cast 1.0.27, rustc-hash 2.1.3, semver 1.0.28, serde 1.0.229,
-serde-untagged 0.1.9, serde_bytes 0.11.19, serde_core 1.0.229, serde_json 1.0.154, syn 3.0.9,
+serde-untagged 0.1.9, serde_bytes 0.11.19, serde_core 1.0.229, serde_json 1.0.157, syn 3.0.9,
 thiserror 1.0.69, thiserror 2.0.21, typeid 1.0.3, utf8-zero 0.8.1
 --------------------------------------------------------------------------------
 Apache License
@@ -2490,7 +2490,7 @@ SOFTWARE.
 
 ================================================================================
 
-pin-project 1.1.13, pin-project-lite 0.2.17, portable-atomic 1.15.0
+pin-project 1.1.13, pin-project-lite 0.2.19, portable-atomic 1.15.0
 --------------------------------------------------------------------------------
 Apache License
                            Version 2.0, January 2004
