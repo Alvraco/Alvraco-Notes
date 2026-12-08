@@ -563,6 +563,7 @@ impl<H: Host> Node<H> {
             return Err("No se sabe dónde está el otro aparato: vuelve a emparejarlos".to_string());
         }
         let target_of = |addrs: &[SocketAddr]| addrs.iter().fold(EndpointAddr::new(key), |t, a| t.with_ip_addr(*a));
+        let started = Instant::now();
         let mut target = target_of(&addrs);
         let mut first = connect_within(&self.endpoint, target.clone(), SYNC_ALPN, FIRST_TRY).await;
         if first.is_err() {
@@ -576,7 +577,8 @@ impl<H: Host> Node<H> {
                 first = connect(&self.endpoint, target.clone(), SYNC_ALPN).await.map_err(|_| first.err().unwrap_or_default());
             }
         }
-        let mut conn = first?;
+        let mut conn = first.inspect_err(|_| eprintln!("sync: no connection after {:?}", started.elapsed()))?;
+        let connected = started.elapsed();
         let mut retried = false;
         loop {
             learn_addr(&self.host, peer, &conn);
@@ -594,7 +596,14 @@ impl<H: Host> Node<H> {
                     conn.close(4u32.into(), b"no greeting");
                     conn = connect(&self.endpoint, target.clone(), SYNC_ALPN).await?;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // a failure that took long is easier to explain with this: how long each phase lasted
+                    eprintln!(
+                        "sync: failed after {:?} (connected at {connected:?}, greeted: {greeted}, retried: {retried})",
+                        started.elapsed()
+                    );
+                    return Err(e);
+                }
             }
         }
     }
