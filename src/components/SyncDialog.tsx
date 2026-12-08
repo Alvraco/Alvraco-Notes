@@ -20,7 +20,7 @@ import {
 } from "../lib/sync-client.ts";
 import { locale, t } from "../lib/i18n.ts";
 import { askLocalNetwork, localNetworkGranted } from "../lib/local-network.ts";
-import { cancelScan, scanQr } from "../lib/qr-scan.ts";
+import { cancelScan, scanErrorText, scanQr } from "../lib/qr-scan.ts";
 import { isMobile } from "../lib/viewport.ts";
 import { QrCode } from "./QrCode.tsx";
 import "./sync-dialog.css";
@@ -217,7 +217,7 @@ export function SyncDialog({
     try {
       read = await scanQr();
     } catch (e) {
-      setError(String(e));
+      setError(scanErrorText(e));
     }
     document.documentElement.classList.remove("scanning");
     scanningRef.current = false;

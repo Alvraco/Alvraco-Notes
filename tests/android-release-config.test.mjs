@@ -24,3 +24,9 @@ test("the app opts out of Android's automatic backup (notes and the AI key stay 
   const manifest = readFileSync("src-tauri/gen/android/app/src/main/AndroidManifest.xml", "utf8");
   assert.match(manifest, /<application[^>]*android:allowBackup="false"/);
 });
+
+test("the release build keeps ML Kit whole: shrunk, the first QR scan crashed the app", () => {
+  const rules = readFileSync("src-tauri/gen/android/app/proguard-rules.pro", "utf8");
+  assert.match(rules, /^-keep class com\.google\.mlkit\.\*\* \{ \*; \}$/m);
+  assert.match(rules, /^-keep class com\.google\.android\.gms\.internal\.mlkit_\*\* \{ \*; \}$/m);
+});
