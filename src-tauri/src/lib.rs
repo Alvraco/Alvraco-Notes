@@ -56,6 +56,12 @@ pub fn run() {
         // The window can only show the app itself.
         .plugin(navigation_guard())
         .setup(|app| {
+            // The states that need nothing go first. On a phone the page loads while this function is still running,
+            // and a command asking for a state that is not managed yet panics, which aborts the app.
+            app.manage(app_update::Pending::default());
+            app.manage(ai::AiState::default());
+            app.manage(sync_service::SyncState::default());
+
             // The camera, to read the pairing QR of another device (phones only; the page may only scan and cancel).
             #[cfg(mobile)]
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
@@ -103,9 +109,7 @@ pub fn run() {
             app.manage(DbState(history::Db::new(conn)?));
             // a key an older version left in ai-config.json moves to the credential store
             ai::migrate_key(app.handle());
-            app.manage(ai::AiState::default());
             // Listens for the devices paired with this one, if the user turned syncing on (it is off until then).
-            app.manage(sync_service::SyncState::default());
             sync_service::start(app.handle().clone());
             // the browser keeps the text typed into the app (search, cells…) unless told not to
             webview_privacy::forget_typed_text(app);
@@ -116,13 +120,11 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
-                app.manage(app_update::Pending::default());
                 app_update::start(app.handle().clone());
             }
             // The phone looks at GitHub's latest release (it cannot replace itself, see `app_update_mobile.rs`).
             #[cfg(mobile)]
             {
-                app.manage(app_update::Pending::default());
                 app_update::start(app.handle().clone());
             }
             Ok(())
@@ -289,6 +291,19 @@ fn is_app_page(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_app_page;
+
+    /// On a phone the page loads while `setup` is still running, and a command that asks for a state nobody has
+    /// managed yet panics, which aborts the app. What needs nothing else is managed before the slow work starts.
+    #[test]
+    fn states_that_need_nothing_are_managed_before_the_slow_setup_work() {
+        let src = include_str!("lib.rs");
+        let slow = src.find("db::init(").unwrap();
+        for state in ["app_update::Pending::default()", "ai::AiState::default()", "sync_service::SyncState::default()"] {
+            let managed: Vec<_> = src.match_indices(&format!("app.manage({state})")).collect();
+            assert_eq!(managed.len(), 1, "{state} is managed once");
+            assert!(managed[0].0 < slow, "{state} is managed after the database is opened");
+        }
+    }
 
     fn page(url: &str, dev: Option<&str>) -> bool {
         let dev = dev.map(|d| d.parse().unwrap());
