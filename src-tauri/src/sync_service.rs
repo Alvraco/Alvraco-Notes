@@ -178,6 +178,7 @@ async fn running(state: &SyncState) -> Result<Arc<Node<AppHost>>, String> {
 /// firewall); the rule is for this program only, UDP, coming in, on private and domain networks (not public ones).
 mod firewall {
     /// Whether a path can be put in a command line, between quotes, without any trick that a shell would read.
+    #[cfg(any(windows, test))]
     pub(super) fn safe(path: &str) -> bool {
         !path.contains(['"', '\'', '`', '$', '%', '^', '&', '|', '<', '>', ';', '\n', '\r'])
     }
