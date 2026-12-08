@@ -17,7 +17,7 @@
 //! blocks a thread of the runtime for as long as the database takes.
 
 use crate::sync_session::{Msg, Session, Summary};
-use iroh::endpoint::{Builder, Connection, RecvStream, SendStream};
+use iroh::endpoint::{Builder, Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use rusqlite::{Connection as Db, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -323,6 +323,10 @@ impl<H: Host> Node<H> {
         let mut builder = Builder::empty()
             .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .secret_key(key)
+            // Some Wi-Fi drivers (seen on a Samsung phone) fail the first big segmented send with an I/O error: the
+            // burst is lost and that connection never recovers, so the first sync after the app starts hangs for 30 s.
+            // Segmentation only saves CPU on bulk transfers, and a sync is not worth that risk.
+            .transport_config(QuicTransportConfig::builder().enable_segmentation_offload(false).build())
             .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()]);
         if let Some(addr) = bind {
             builder = builder
